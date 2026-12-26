@@ -1,10 +1,8 @@
 import os
-import sys
 import threading
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 from flask import Flask, jsonify
-import joblib
 import numpy as np
 import pandas as pd
 import requests
@@ -16,21 +14,6 @@ application = app
 # Render Environment Variables నుండి మాత్రమే సురక్షితంగా లోడ్ అవుతుంది
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-
-# AI మోడల్స్ లోడింగ్
-ai_model_fvg = None
-if os.path.exists("fvg_ai_model.pkl"):
-    try:
-        ai_model_fvg = joblib.load("fvg_ai_model.pkl")
-    except Exception as e:
-        print("FVG Model Load Error: " + str(e))
-
-ai_model_pa = None
-if os.path.exists("price_action_ai_model.pkl"):
-    try:
-        ai_model_pa = joblib.load("price_action_ai_model.pkl")
-    except Exception as e:
-        print("PA Model Load Error: " + str(e))
 
 # =========================================================
 # STOCKS & CRYPTO UNIVERSE (NIFTY 50 + NEXT 50 + CRYPTO)
@@ -48,51 +31,49 @@ NIFTY_NEXT50_STOCKS = [
     "GAIL", "IOC", "CHOLAFIN", "PNB", "BANKBARODA", "CANBK"
 ]
 
-# మొత్తం స్కాన్ లిస్ట్ (Nifty 50 + Next 50)
 NSE_STOCKS = list(dict.fromkeys(NIFTY50_STOCKS + NIFTY_NEXT50_STOCKS))
 
-# PDH/PDL బ్యాక్‌టెస్ట్ చేసిన 10 క్రిప్టో కాయిన్స్ (Binance Pairs)
 PDH_PDL_COINS = [
     "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT",
     "DOGEUSDT", "ADAUSDT", "TRXUSDT", "AVAXUSDT", "LINKUSDT"
 ]
 
-# టాప్ 5 IST గంటలు (00:00, 01:00, 12:00, 19:00, 21:00)
-TOP5_IST_HOURS = {0, 1, 12, 19, 21}
-
-STRATEGIES = [
-    "VN_SNIPER_PRO",
-    "STOCKS_TYPE1_AI_FVG",
-    "STOCKS_TYPE3_HYBRID",
-    "STOCKS_TYPE5_15EMA_AI",
-    "STOCKS_SMC_LIQUIDITY",
-    "STOCKS_EMA_VWAP_RSI_FILTERED",
-    "CRYPTO_24X7_SMC_AND_15EMA",
-    "CRYPTO_EMA_VWAP_RSI_FILTERED",
-    "CRYPTO_PDH_PDL_TOP5_IST"
+BINANCE_BASES = [
+    "https://api.binance.com",
+    "https://data-api.binance.vision",
+    "https://api1.binance.com",
+    "https://api2.binance.com"
 ]
 
 ALERT_TIMESTAMPS = {}
-ACTIVE_TRADES = {s: {} for s in STRATEGIES}
-AUDIT_LOGS = {s: [] for s in STRATEGIES}
-VN_SNIPER_TODAY_TRADES = []  # 3:20 PM Win/Loss ఆడిట్ కోసం ప్రత్యేక ట్రాకర్
-AUDIT_SENT_TODAY = False
-VN_AUDIT_SENT_TODAY = False
+VN_SNIPER_TODAY_TRADES = []
+LAST_RESET_DATE = None
+LAST_VN_AUDIT_DATE = None  # ఏడాది పొడవునా ప్రతిరోజు 3:20 PM రిపోర్ట్ కోసం
 
 def send_telegram_msg(msg_text):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False
-    url = "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage"
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": msg_text, "parse_mode": "Markdown"}
     try:
-        resp = requests.post(url, json=payload, timeout=6.0)
+        resp = requests.post(url, json=payload, timeout=8.0)
         return resp.status_code == 200
-    except:
+    except Exception:
         return False
 
-# =====================================
-# COMMON TECHNICAL INDICATORS
-# =====================================
+def binance_get(path, params=None, timeout=5.0):
+    for base in BINANCE_BASES:
+        try:
+            r = requests.get(f"{base}{path}", params=params, timeout=timeout)
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            continue
+    return None
+
+# =========================================================
+# COMMON TECHNICAL INDICATORS (VN-SNIPER PRO ONLY)
+# =========================================================
 def calculate_atr(df, period=14):
     high = df["High"]
     low = df["Low"]
@@ -100,8 +81,8 @@ def calculate_atr(df, period=14):
     prev_close = close.shift(1)
     tr = pd.concat([
         high - low,
-        abs(high - prev_close),
-        abs(low - prev_close)
+        (high - prev_close).abs(),
+        (low - prev_close).abs()
     ], axis=1).max(axis=1)
     return tr.rolling(period).mean()
 
@@ -109,22 +90,10 @@ def calculate_rsi(series, period=14):
     delta = series.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, np.nan)
     return 100 - (100 / (1 + rs))
-
-def calculate_vwap(df):
-    tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
-    tpv = tp * df["Volume"]
-    if isinstance(df.index, pd.DatetimeIndex):
-        dates = df.index.date
-        cum_tpv = tpv.groupby(dates).cumsum()
-        cum_vol = df["Volume"].groupby(dates).cumsum()
-    else:
-        cum_tpv = tpv.cumsum()
-        cum_vol = df["Volume"].cumsum()
-    return np.where(cum_vol > 0, cum_tpv / cum_vol, df["Close"])
 
 # =========================================================
 # 🔥 VN-SNIPER PRO ENGINE (VENKAT & NIDHI JOINT PROJECT)
@@ -189,9 +158,7 @@ def generate_vn_sniper_signal(df, symbol, pdh=None, pdl=None):
     choch_short = close < float(row["SwingLow"])
 
     vol_ratio = round(vol / vol_ma, 2) if vol_ma > 0 else 1.0
-    vol_ok = True
-    if cfg["use_volume"] and vol_ma > 0:
-        vol_ok = vol >= 1.2 * vol_ma
+    vol_ok = True if (not cfg["use_volume"] or vol_ma <= 0) else (vol >= 1.2 * vol_ma)
 
     v2_long_ok, v2_short_ok = True, True
     if cfg["mode"] == "V2":
@@ -204,7 +171,6 @@ def generate_vn_sniper_signal(df, symbol, pdh=None, pdl=None):
     reason_parts = []
 
     if cfg["type"] == "SWEEP":
-        # ప్రస్తుత రోజు (Today's session) డేటాలో ఎప్పుడైనా PDH/PDL స్వీప్ జరిగిందేమో చెక్ చేయడం
         today_date = d.index[-1].date()
         today_df = d[d.index.date == today_date]
         swept_low = ((today_df["Low"] < pdl) & (today_df["Close"] > pdl)).any() and (close > pdl)
@@ -213,40 +179,40 @@ def generate_vn_sniper_signal(df, symbol, pdh=None, pdl=None):
         if swept_low and ema_long and choch_long and vol_ok and v2_long_ok:
             signal = "BUY (SWEEP)"
             reason_parts = [
-                f"PDL ({round(pdl, 2)}) Today's Session Sweep + Close Inside",
-                f"EMA20 > EMA50 (Bullish Trend)",
-                f"CHoCH Break Above {round(float(row['SwingHigh']), 2)}"
+                f"PDL ({round(pdl, 2)}) Today Sweep + Inside",
+                "EMA20 > EMA50",
+                f"CHoCH > {round(float(row['SwingHigh']), 2)}"
             ]
         elif swept_high and ema_short and choch_short and vol_ok and v2_short_ok:
             signal = "SELL (SWEEP)"
             reason_parts = [
-                f"PDH ({round(pdh, 2)}) Today's Session Sweep + Close Inside",
-                f"EMA20 < EMA50 (Bearish Trend)",
-                f"CHoCH Break Below {round(float(row['SwingLow']), 2)}"
+                f"PDH ({round(pdh, 2)}) Today Sweep + Inside",
+                "EMA20 < EMA50",
+                f"CHoCH < {round(float(row['SwingLow']), 2)}"
             ]
     else:
         if float(prev["Close"]) <= pdh and close > pdh and ema_long and choch_long and vol_ok and v2_long_ok:
             signal = "BUY (BREAKOUT)"
             reason_parts = [
-                f"PDH ({round(pdh, 2)}) Strong Breakout",
-                f"EMA20 > EMA50 (Bullish Trend)",
-                f"CHoCH Break Above {round(float(row['SwingHigh']), 2)}"
+                f"PDH ({round(pdh, 2)}) Breakout",
+                "EMA20 > EMA50",
+                f"CHoCH > {round(float(row['SwingHigh']), 2)}"
             ]
         elif float(prev["Close"]) >= pdl and close < pdl and ema_short and choch_short and vol_ok and v2_short_ok:
             signal = "SELL (BREAKOUT)"
             reason_parts = [
-                f"PDL ({round(pdl, 2)}) Strong Breakdown",
-                f"EMA20 < EMA50 (Bearish Trend)",
-                f"CHoCH Break Below {round(float(row['SwingLow']), 2)}"
+                f"PDL ({round(pdl, 2)}) Breakdown",
+                "EMA20 < EMA50",
+                f"CHoCH < {round(float(row['SwingLow']), 2)}"
             ]
 
     if not signal:
         return None
 
     if cfg["use_volume"]:
-        reason_parts.append(f"Vol {vol_ratio}x (>=1.2x)")
+        reason_parts.append(f"Vol {vol_ratio}x")
     if cfg["mode"] == "V2":
-        reason_parts.append(f"RSI {round(rsi, 1)} & Candle<=2xATR")
+        reason_parts.append(f"RSI {round(rsi, 1)} & <=2xATR")
 
     entry = round(close, 4)
     if "BUY" in signal:
@@ -292,7 +258,6 @@ def format_vn_sniper_alert(res, is_crypto=False):
     )
 
 def record_vn_trade(res, is_crypto=False):
-    """రోజువారీ 3:20 PM Win/Loss రిపోర్ట్ కోసం ట్రేడ్‌ను సేవ్ చేస్తుంది"""
     global VN_SNIPER_TODAY_TRADES
     for t in VN_SNIPER_TODAY_TRADES:
         if t["symbol"] == res["symbol"] and t["signal"] == res["signal"]:
@@ -310,31 +275,30 @@ def record_vn_trade(res, is_crypto=False):
 def get_latest_price(symbol, is_crypto=False):
     try:
         if is_crypto:
-            url = "https://api.binance.com/api/v3/ticker/price?symbol=" + symbol
-            r = requests.get(url, timeout=4.0)
-            if r.status_code == 200:
-                return float(r.json()["price"])
+            data = binance_get("/api/v3/ticker/price", params={"symbol": symbol}, timeout=4.0)
+            if data and "price" in data:
+                return float(data["price"])
         else:
             stk, _ = fetch_nse_candles_and_live(symbol)
             if stk:
                 return float(stk["close"])
-    except:
+    except Exception:
         pass
     return None
 
 def send_vn_sniper_320_report():
-    """3:20 PM IST తర్వాత VN-Sniper Pro Win/Loss లిస్ట్ పంపుతుంది"""
+    ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
+    date_str = ist_now.strftime("%d-%b-%Y")
+
     if not VN_SNIPER_TODAY_TRADES:
         send_telegram_msg(
-            "📋 *VN-Sniper Pro — 3:20 PM Daily Report*\n"
+            f"📋 *VN-Sniper Pro — 3:20 PM Daily Report* ({date_str})\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "ఈరోజు VN-Sniper Pro సెటప్‌పై ఏ ట్రేడ్స్ ఎగ్జిక్యూట్ కాలేదు."
         )
         return
 
-    wins = 0
-    losses = 0
-    pending = 0
+    wins = losses = pending = 0
     lines = []
 
     for t in VN_SNIPER_TODAY_TRADES:
@@ -364,15 +328,14 @@ def send_vn_sniper_320_report():
         else:
             pending += 1
 
-        lines.append(
-            f"{status} | `{t['symbol']}` ({t['signal']}) | Entry: `{cur_sym}{t['entry']}` | CMP: `{cur_sym}{round(cur_p, 2) if cur_p else 'N/A'}`"
-        )
+        cmp_txt = f"{cur_sym}{round(cur_p, 2)}" if cur_p is not None else "N/A"
+        lines.append(f"{status} | `{t['symbol']}` ({t['signal']}) | Entry: `{cur_sym}{t['entry']}` | CMP: `{cmp_txt}`")
 
     total = len(VN_SNIPER_TODAY_TRADES)
     win_rate = round((wins / (wins + losses)) * 100, 1) if (wins + losses) > 0 else 0.0
 
     report = (
-        f"📊 *VN-Sniper Pro — 3:20 PM Win/Loss Report*\n"
+        f"📊 *VN-Sniper Pro — 3:20 PM Win/Loss Report* ({date_str})\n"
         f"_(Venkat & Nidhi Smart Engine)_\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📌 *Total Signals:* `{total}`\n"
@@ -385,201 +348,28 @@ def send_vn_sniper_320_report():
     send_telegram_msg(report)
 
 # =========================================================
-# EXISTING: PDH / PDL LIQUIDITY SWEEP (TOP 5 IST HOURS ONLY)
+# DATA FEEDS (BINANCE WITH FALLBACK & NSE/TV)
 # =========================================================
 def fetch_binance_daily_pdh_pdl(symbol="BTCUSDT"):
-    try:
-        url = "https://api.binance.com/api/v3/klines?symbol=" + symbol + "&interval=1d&limit=2"
-        resp = requests.get(url, timeout=4.0)
-        if resp.status_code == 200:
-            raw = resp.json()
-            if len(raw) >= 2:
-                prev_day = raw[-2]
-                return float(prev_day[2]), float(prev_day[3])
-    except:
-        pass
+    raw = binance_get("/api/v3/klines", params={"symbol": symbol, "interval": "1d", "limit": 2}, timeout=4.0)
+    if raw and len(raw) >= 2:
+        prev_day = raw[-2]
+        return float(prev_day[2]), float(prev_day[3])
     return None, None
 
-def analyze_pdh_pdl_sweep(df_c, pdh, pdl, enforce_time_filter=True):
-    if df_c is None or len(df_c) < 2 or pdh is None or pdl is None or pdh <= pdl:
-        return None
-    last = df_c.iloc[-1]
-    candle_time_ist = df_c.index[-1]
-    if enforce_time_filter and candle_time_ist.hour not in TOP5_IST_HOURS:
-        return None
-
-    h, l, c = float(last["High"]), float(last["Low"]), float(last["Close"])
-    if (l < pdl) and (c > pdl) and (c < pdh):
-        risk = c - l
-        if risk > 0 and (pdh - c) > 0:
-            return {
-                "signal": "BUY", "time_ist": candle_time_ist.strftime("%H:%M IST"),
-                "pdh": round(pdh, 4), "pdl": round(pdl, 4), "entry": round(c, 4),
-                "stop": round(l, 4), "risk": round(risk, 4),
-                "half_tp": round(c + (pdh - c) * 0.5, 4), "full_tp": round(pdh, 4),
-                "tp_1_2": round(c + risk * 2.0, 4), "tp_1_3": round(c + risk * 3.0, 4)
-            }
-    if (h > pdh) and (c < pdh) and (c > pdl):
-        risk = h - c
-        if risk > 0 and (c - pdl) > 0:
-            return {
-                "signal": "SELL", "time_ist": candle_time_ist.strftime("%H:%M IST"),
-                "pdh": round(pdh, 4), "pdl": round(pdl, 4), "entry": round(c, 4),
-                "stop": round(h, 4), "risk": round(risk, 4),
-                "half_tp": round(c - (c - pdl) * 0.5, 4), "full_tp": round(pdl, 4),
-                "tp_1_2": round(c - risk * 2.0, 4), "tp_1_3": round(c - risk * 3.0, 4)
-            }
-    return None
-
-# =========================================================
-# EXISTING: EMA 9/21 + VWAP + RSI + TIME + VOL + EMA50
-# =========================================================
-def analyze_ema_vwap_rsi_filtered(df, is_crypto=False):
-    if df is None or len(df) < 55:
-        return None
-    d = df.copy()
-    d["EMA9"] = d["Close"].ewm(span=9, adjust=False).mean()
-    d["EMA21"] = d["Close"].ewm(span=21, adjust=False).mean()
-    d["EMA50"] = d["Close"].ewm(span=50, adjust=False).mean()
-    d["RSI"] = calculate_rsi(d["Close"], 14)
-    d["VWAP"] = calculate_vwap(d)
-    d["ATR"] = calculate_atr(d, 14)
-    d["VolMA20"] = d["Volume"].rolling(20).mean()
-
-    curr, prev = d.iloc[-1], d.iloc[-2]
-    if not is_crypto:
-        ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
-        cur_mins = ist_now.hour * 60 + ist_now.minute
-        if not (585 <= cur_mins <= 855):
-            return None
-
-    close, vwap = float(curr["Close"]), float(curr["VWAP"])
-    ema9, ema21, ema50 = float(curr["EMA9"]), float(curr["EMA21"]), float(curr["EMA50"])
-    prev_ema9, prev_ema21 = float(prev["EMA9"]), float(prev["EMA21"])
-    rsi, vol, vol_ma, atr = float(curr["RSI"]), float(curr["Volume"]), float(curr["VolMA20"]), float(curr["ATR"])
-
-    if any(pd.isna(x) for x in [close, vwap, ema9, ema21, ema50, rsi, vol, vol_ma, atr]) or atr <= 0 or vwap <= 0:
-        return None
-    if not (vol >= vol_ma and abs(close - vwap) / vwap <= 0.008):
-        return None
-
-    vol_ratio = round(vol / vol_ma, 2) if vol_ma > 0 else 1.0
-    sl_dist = max(atr * 1.5, close * 0.0015)
-
-    if (ema9 > ema21) and (prev_ema9 <= prev_ema21) and (close > vwap) and (close > ema50) and (rsi >= 55.0):
-        return {
-            "signal": "BUY", "entry": round(close, 4), "stop": round(close - sl_dist, 4),
-            "target1": round(close + sl_dist, 4), "target2": round(close + sl_dist * 2.0, 4),
-            "vwap": round(vwap, 4), "rsi": round(rsi, 1), "vol_ratio": vol_ratio
-        }
-    if (ema9 < ema21) and (prev_ema9 >= prev_ema21) and (close < vwap) and (close < ema50) and (rsi <= 45.0):
-        return {
-            "signal": "SELL", "entry": round(close, 4), "stop": round(close + sl_dist, 4),
-            "target1": round(close - sl_dist, 4), "target2": round(close - sl_dist * 2.0, 4),
-            "vwap": round(vwap, 4), "rsi": round(rsi, 1), "vol_ratio": vol_ratio
-        }
-    return None
-
-# =====================================
-# SMC LIQUIDITY + MSS ENGINE (CORE)
-# =====================================
-def get_pivots(df, window=2):
-    highs, lows = [], []
-    for i in range(window, len(df) - window):
-        h, l = df["High"].iloc[i], df["Low"].iloc[i]
-        if h > max(df["High"].iloc[i-window:i].max(), df["High"].iloc[i+1:i+window+1].max()):
-            highs.append((i, h))
-        if l < min(df["Low"].iloc[i-window:i].min(), df["Low"].iloc[i+1:i+window+1].min()):
-            lows.append((i, l))
-    return highs, lows
-
-def find_liquidity_levels(pivots, tolerance):
-    if not pivots:
-        return []
-    levels = []
-    for i, price in pivots:
-        matched = False
-        for level in levels:
-            if abs(price - np.mean(level["prices"])) <= tolerance:
-                level["prices"].append(price)
-                matched = True
-                break
-        if not matched:
-            levels.append({"prices": [price]})
-    return [float(np.mean(lvl["prices"])) for lvl in levels if len(lvl["prices"]) >= 2]
-
-def analyze_smc_liquidity(df, lookback=80):
-    if df is None or len(df) < lookback:
-        return None
-    df = df.copy()
-    df["ATR"] = calculate_atr(df)
-    last = df.iloc[-1]
-    atr = last["ATR"]
-    if pd.isna(atr) or atr <= 0:
-        return None
-
-    pivots_high, pivots_low = get_pivots(df.iloc[:-1])
-    if not pivots_high or not pivots_low:
-        return None
-    recent_highs = [p for p in pivots_high if p[0] >= len(df) - 60]
-    recent_lows = [p for p in pivots_low if p[0] >= len(df) - 60]
-    if not recent_highs or not recent_lows:
-        return None
-
-    tolerance, buffer = atr * 0.15, atr * 0.05
-    equal_highs = find_liquidity_levels(recent_highs, tolerance)
-    equal_lows = find_liquidity_levels(recent_lows, tolerance)
-
-    bsl = max(equal_highs) if equal_highs else max(p[1] for p in recent_highs)
-    ssl = min(equal_lows) if equal_lows else min(p[1] for p in recent_lows)
-
-    o, h, l, c = last["Open"], last["High"], last["Low"], last["Close"]
-    strong_candle = abs(c - o) >= atr * 0.8
-
-    if (l < ssl - buffer) and (c > ssl) and (c > recent_highs[-1][1]) and (c > o) and strong_candle:
-        entry, stop = float(c), float(l - atr * 0.1)
-        risk = entry - stop
-        if risk > 0:
-            return {
-                "signal": "BUY", "entry": round(entry, 4), "stop": round(stop, 4),
-                "target1": round(entry + risk, 4), "target2": round(entry + risk * 2.0, 4),
-                "liquidity": round(float(ssl), 4)
-            }
-    if (h > bsl + buffer) and (c < bsl) and (c < recent_lows[-1][1]) and (c < o) and strong_candle:
-        entry, stop = float(c), float(h + atr * 0.1)
-        risk = stop - entry
-        if risk > 0:
-            return {
-                "signal": "SELL", "entry": round(entry, 4), "stop": round(stop, 4),
-                "target1": round(entry - risk, 4), "target2": round(entry - risk * 2.0, 4),
-                "liquidity": round(float(bsl), 4)
-            }
-    return None
-
-# =====================================
-# ZERO-LAG DATA FEEDS (BINANCE & TV)
-# =====================================
-def get_top_momentum_crypto(limit=10):
-    return list(PDH_PDL_COINS[:limit])
-
 def fetch_binance_candles(symbol="BTCUSDT", limit=90):
-    try:
-        url = "https://api.binance.com/api/v3/klines?symbol=" + symbol + "&interval=5m&limit=" + str(limit)
-        resp = requests.get(url, timeout=4.0)
-        if resp.status_code == 200:
-            raw = resp.json()
-            df = pd.DataFrame(raw, columns=[
-                'open_time', 'Open', 'High', 'Low', 'Close', 'Volume',
-                'close_time', 'qav', 'num_trades', 'tbb', 'tbq', 'ignore'
-            ])
-            df['Datetime'] = pd.to_datetime(df['open_time'], unit='ms', utc=True).dt.tz_convert('Asia/Kolkata')
-            df.set_index('Datetime', inplace=True)
-            for col in ['Open', 'High', 'Low', 'Close', 'Volume']:
-                df[col] = df[col].astype(float)
-            return df[['Open', 'High', 'Low', 'Close', 'Volume']].iloc[:-1]
-    except:
-        pass
-    return None
+    raw = binance_get("/api/v3/klines", params={"symbol": symbol, "interval": "5m", "limit": limit}, timeout=4.5)
+    if not raw:
+        return None
+    df = pd.DataFrame(raw, columns=[
+        'open_time', 'Open', 'High', 'Low', 'Close', 'Volume',
+        'close_time', 'qav', 'num_trades', 'tbb', 'tbq', 'ignore'
+    ])
+    df['Datetime'] = pd.to_datetime(df['open_time'], unit='ms', utc=True).dt.tz_convert('Asia/Kolkata')
+    df.set_index('Datetime', inplace=True)
+    for col in ['Open', 'High', 'Low', 'Close', 'Volume']:
+        df[col] = df[col].astype(float)
+    return df[['Open', 'High', 'Low', 'Close', 'Volume']].iloc[:-1]
 
 def fetch_nse_candles_and_live(symbol):
     live_info = None
@@ -587,7 +377,7 @@ def fetch_nse_candles_and_live(symbol):
         url = "https://scanner.tradingview.com/india/scan"
         payload = {
             "symbols": {"tickers": ["NSE:" + symbol], "query": {"types": []}},
-            "columns": ["open", "high", "low", "close", "volume", "VWAP", "RSI", "EMA5", "EMA13", "EMA15"]
+            "columns": ["open", "high", "low", "close", "volume"]
         }
         resp = requests.post(url, json=payload, headers={"User-Agent": "Mozilla/5.0"}, timeout=3.5)
         if resp.status_code == 200:
@@ -596,19 +386,14 @@ def fetch_nse_candles_and_live(symbol):
                 v = d[0]['d']
                 live_info = {
                     "open": float(v[0]), "high": float(v[1]), "low": float(v[2]),
-                    "close": float(v[3]), "volume": float(v[4]),
-                    "vwap": float(v[5]) if v[5] else float(v[3]),
-                    "rsi": float(v[6]) if v[6] else 50.0,
-                    "ema_5": float(v[7]) if v[7] else float(v[3]),
-                    "ema_13": float(v[8]) if v[8] else float(v[3]),
-                    "ema_15": float(v[9]) if v[9] else float(v[3])
+                    "close": float(v[3]), "volume": float(v[4])
                 }
-    except:
+    except Exception:
         pass
 
     df_candles = None
     try:
-        yf_url = "https://query1.finance.yahoo.com/v8/finance/chart/" + symbol + ".NS?range=2d&interval=5m"
+        yf_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}.NS?range=2d&interval=5m"
         r = requests.get(yf_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4.0)
         if r.status_code == 200:
             res = r.json()['chart']['result'][0]
@@ -618,7 +403,7 @@ def fetch_nse_candles_and_live(symbol):
                 "Open": q['open'], "High": q['high'],
                 "Low": q['low'], "Close": q['close'], "Volume": q['volume']
             }, index=pd.to_datetime(ts, unit='s', utc=True).tz_convert('Asia/Kolkata')).dropna().iloc[:-1]
-    except:
+    except Exception:
         pass
     return live_info, df_candles
 
@@ -629,44 +414,40 @@ def is_nse_market_open():
     cur_mins = ist_now.hour * 60 + ist_now.minute
     return 555 <= cur_mins <= 930
 
-# =====================================
-# BACKGROUND LIVE SCANNER & AUDIT LOOP
-# =====================================
+# =========================================================
+# BACKGROUND LIVE SCANNER & YEAR-ROUND 3:20 PM AUDIT
+# =========================================================
 def background_scanner_and_audit():
-    global ALERT_TIMESTAMPS, AUDIT_SENT_TODAY, VN_AUDIT_SENT_TODAY, ACTIVE_TRADES, AUDIT_LOGS, VN_SNIPER_TODAY_TRADES
+    global ALERT_TIMESTAMPS, VN_SNIPER_TODAY_TRADES, LAST_RESET_DATE, LAST_VN_AUDIT_DATE
     ist = pytz.timezone("Asia/Kolkata")
 
     while True:
         try:
             now = datetime.now(ist)
+            today_key = now.strftime("%Y-%m-%d")
 
-            # ఉదయం 9:00-9:15 మధ్య డేటా రీసెట్
-            if now.hour == 9 and now.minute < 15:
+            # ప్రతిరోజూ ఉదయం 9:00-9:15 మధ్య డేటా రీసెట్ (ఏడాది పొడవునా)
+            if now.hour == 9 and now.minute < 15 and LAST_RESET_DATE != today_key:
                 ALERT_TIMESTAMPS.clear()
-                ACTIVE_TRADES = {s: {} for s in STRATEGIES}
-                AUDIT_LOGS = {s: [] for s in STRATEGIES}
                 VN_SNIPER_TODAY_TRADES = []
-                AUDIT_SENT_TODAY = False
-                VN_AUDIT_SENT_TODAY = False
+                LAST_RESET_DATE = today_key
 
-            # 3:20 PM IST: VN-Sniper Pro Win/Loss ఆడిట్ రిపోర్ట్
-            if (now.hour == 15 and now.minute >= 20) or now.hour > 15:
-                if not VN_AUDIT_SENT_TODAY:
-                    send_vn_sniper_320_report()
-                    VN_AUDIT_SENT_TODAY = True
+            # ప్రతిరోజూ 3:20 PM IST తర్వాత VN-Sniper Pro Win/Loss రిపోర్ట్ (ఏడాది పొడవునా)
+            if ((now.hour == 15 and now.minute >= 20) or now.hour > 15) and LAST_VN_AUDIT_DATE != today_key:
+                send_vn_sniper_320_report()
+                LAST_VN_AUDIT_DATE = today_key
 
             curr_epoch = time.time()
 
-            # A. 24/7 క్రిప్టో స్కాన్ (VN-Sniper Pro + PDH/PDL + EWR + SMC)
+            # A. 24/7 క్రిప్టో స్కాన్ (VN-Sniper Pro)
             for pair in PDH_PDL_COINS:
                 df_c = fetch_binance_candles(pair, limit=90)
                 if df_c is None or len(df_c) < 55:
                     continue
-
                 pdh, pdl = fetch_binance_daily_pdh_pdl(pair)
                 vn_res = generate_vn_sniper_signal(df_c, pair, pdh=pdh, pdl=pdl)
                 if vn_res:
-                    k_vn = "VN_CRYPTO_" + pair + "_" + vn_res["signal"]
+                    k_vn = f"VN_CRYPTO_{pair}_{vn_res['signal']}"
                     if curr_epoch - ALERT_TIMESTAMPS.get(k_vn, 0) > 1800:
                         ALERT_TIMESTAMPS[k_vn] = curr_epoch
                         record_vn_trade(vn_res, is_crypto=True)
@@ -675,11 +456,11 @@ def background_scanner_and_audit():
             # B. NSE స్టాక్స్ స్కాన్ (Nifty 50 + Next 50)
             if is_nse_market_open():
                 for sym in NSE_STOCKS:
-                    stk, df_stk = fetch_nse_candles_and_live(sym)
+                    _, df_stk = fetch_nse_candles_and_live(sym)
                     if df_stk is not None and len(df_stk) >= 55:
                         vn_stk = generate_vn_sniper_signal(df_stk, sym)
                         if vn_stk:
-                            k_vn = "VN_STK_" + sym + "_" + vn_stk["signal"]
+                            k_vn = f"VN_STK_{sym}_{vn_stk['signal']}"
                             if curr_epoch - ALERT_TIMESTAMPS.get(k_vn, 0) > 1800:
                                 ALERT_TIMESTAMPS[k_vn] = curr_epoch
                                 record_vn_trade(vn_stk, is_crypto=False)
@@ -691,19 +472,18 @@ def background_scanner_and_audit():
 
 threading.Thread(target=background_scanner_and_audit, daemon=True).start()
 
-# =====================================
-# యాప్ SCAN బటన్ ఎండ్‌పాయింట్ (VN-Sniper Pro)
-# =====================================
+# =========================================================
+# ENDPOINTS
+# =========================================================
 @application.route('/scan_top', methods=['GET'])
 def scan_top():
     ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
     today_str = ist_now.strftime("%d-%b %I:%M %p")
     found_signals = []
 
-    # 1. Nifty 50 + Next 50 స్టాక్స్ స్కాన్
     if is_nse_market_open():
         for sym in NSE_STOCKS:
-            stk, df_stk = fetch_nse_candles_and_live(sym)
+            _, df_stk = fetch_nse_candles_and_live(sym)
             if df_stk is not None and len(df_stk) >= 55:
                 vn_stk = generate_vn_sniper_signal(df_stk, sym)
                 if vn_stk:
@@ -716,7 +496,6 @@ def scan_top():
                         "accuracy": vn_stk["reason"]
                     })
 
-    # 2. Crypto స్కాన్ (24/7)
     for pair in PDH_PDL_COINS:
         df_c = fetch_binance_candles(pair, limit=90)
         if df_c is not None and len(df_c) >= 55:
@@ -746,6 +525,26 @@ def scan_top():
         "accuracy": "Waiting for clean PDH/PDL + EMA + CHoCH"
     }])
 
+@application.route('/debug_crypto', methods=['GET'])
+def debug_crypto():
+    out = []
+    for pair in PDH_PDL_COINS:
+        df_c = fetch_binance_candles(pair, limit=90)
+        if df_c is None or len(df_c) < 55:
+            out.append({"pair": pair, "status": "NO_DATA"})
+            continue
+        pdh, pdl = fetch_binance_daily_pdh_pdl(pair)
+        sig = generate_vn_sniper_signal(df_c, pair, pdh=pdh, pdl=pdl)
+        last = df_c.iloc[-1]
+        out.append({
+            "pair": pair,
+            "close": round(float(last["Close"]), 4),
+            "pdh": pdh,
+            "pdl": pdl,
+            "signal": sig["signal"] if sig else None
+        })
+    return jsonify(out)
+
 @application.route('/vn_report', methods=['GET'])
 def manual_vn_report():
     send_vn_sniper_320_report()
@@ -761,6 +560,7 @@ def home():
     return jsonify({
         "status": "ONLINE",
         "engine": "VN-Sniper Pro (Venkat & Nidhi Smart PDH-CHoCH Sniper)",
+        "audit_schedule": "3:20 PM IST Daily (Year-Round)",
         "universe": {
             "nifty50": len(NIFTY50_STOCKS),
             "nifty_next50": len(NIFTY_NEXT50_STOCKS),
