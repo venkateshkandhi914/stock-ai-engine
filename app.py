@@ -14,16 +14,15 @@ from flask import Flask, jsonify, request
 app = Flask(__name__)
 application = app
 
-
 # ==========================================================
-# 1. CONFIGURATION (Render Environment Variables లో సెట్ చేయండి)
+# 1. CONFIGURATION (మీ Render Environment Variables తో సరిగ్గా మ్యాచ్)
 # ==========================================================
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "YOUR_BOT_TOKEN_HERE")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID_HERE")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-CAPITAL = float(os.environ.get("CAPITAL", "50000"))       # మీ క్యాపిటల్ (₹)
-RISK_PCT = float(os.environ.get("RISK_PCT", "1.0"))         # ఒక ట్రేడ్‌కి రిస్క్ %
-SCAN_INTERVAL_SEC = 300                                     # ప్రతి 5 నిమిషాలకు స్కాన్
+CAPITAL = float(os.getenv("CAPITAL", "50000"))       # మీ క్యాపిటల్ (₹)
+RISK_PCT = float(os.getenv("RISK_PCT", "1.0"))       # ఒక ట్రేడ్‌కి రిస్క్ %
+SCAN_INTERVAL_SEC = 300                              # ప్రతి 5 నిమిషాలకు స్కాన్
 
 IST = pytz.timezone("Asia/Kolkata")
 
@@ -47,10 +46,10 @@ AUDIT_SENT_DATE = ""
 # 2. TELEGRAM HELPER
 # ==========================================================
 def send_telegram(message):
-    if "YOUR_BOT_TOKEN" in TELEGRAM_TOKEN or "YOUR_CHAT_ID" in TELEGRAM_CHAT_ID:
-        print("[TG SKIP] Token/Chat ID set కాలేదు:", message[:80])
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[TG SKIP] TELEGRAM_BOT_TOKEN లేదా TELEGRAM_CHAT_ID దొరకలేదు!")
         return False
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message,
@@ -85,7 +84,6 @@ def run_time_machine(win_rate_pct=45.0, avg_win_r=2.0, avg_loss_r=-1.0,
     drawdowns = running_max - cum_r
     max_dds_r = np.max(drawdowns, axis=1)
 
-    # Worst losing streak (first 1,000 paths for speed)
     losses_bool = (r_matrix < 0).astype(int)
     worst_streak = 0
     for row in losses_bool[:1000]:
@@ -163,11 +161,6 @@ def get_news_mood(symbol_name):
 # 6. DATA FETCHERS (Binance -> KuCoin -> yfinance 3-Step Fallback)
 # ==========================================================
 def fetch_crypto_candles(symbol="BTCUSDT", interval="5m", limit=120):
-    """
-    1) Binance Vision API
-    2) KuCoin Public API (Render US లో సాధారణంగా బ్లాక్ కాదు)
-    3) Yahoo Finance Fallback (ఉదా: BTC-USD)
-    """
     # --- 1) Binance Vision ---
     try:
         r = requests.get(
@@ -185,8 +178,6 @@ def fetch_crypto_candles(symbol="BTCUSDT", interval="5m", limit=120):
                 df[col] = df[col].astype(float)
             df["Datetime"] = pd.to_datetime(df["OpenTime"], unit="ms", utc=True).dt.tz_convert(IST)
             return df[["Datetime", "Open", "High", "Low", "Close", "Volume"]]
-        else:
-            print(f"[BINANCE ERR] {symbol} HTTP {r.status_code}")
     except Exception as e:
         print(f"[BINANCE EXC] {symbol}: {e}")
 
@@ -210,8 +201,6 @@ def fetch_crypto_candles(symbol="BTCUSDT", interval="5m", limit=120):
                     df[col] = df[col].astype(float)
                 df["Datetime"] = pd.to_datetime(df["OpenTime"].astype(int), unit="s", utc=True).dt.tz_convert(IST)
                 return df[["Datetime", "Open", "High", "Low", "Close", "Volume"]]
-        else:
-            print(f"[KUCOIN ERR] {kc_sym} HTTP {r.status_code}")
     except Exception as e:
         print(f"[KUCOIN EXC] {symbol}: {e}")
 
@@ -259,7 +248,7 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
     df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
     df["VolSMA"] = df["Volume"].rolling(20).mean()
 
-    curr = df.iloc[-2]   # తాజాగా క్లోజ్ అయిన క్యాండిల్ (నో రీపెయింట్)
+    curr = df.iloc[-2]
     prev = df.iloc[-3]
     recent_low = df["Low"].iloc[-12:-2].min()
     recent_high = df["High"].iloc[-12:-2].max()
@@ -271,7 +260,6 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
     vol_ok = (curr["VolSMA"] > 0) and (curr["Volume"] >= 1.2 * curr["VolSMA"])
     signal = None
 
-    # LONG SETUP: EMA9 > EMA20 లేదా Recent Low Sweep + Bullish Close + Volume
     if ((curr["Close"] > curr["EMA9"] > curr["EMA20"] and prev["Close"] <= prev["EMA9"]) or
         (curr["Low"] < recent_low and curr["Close"] > recent_low and curr["Close"] > curr["Open"])) and vol_ok:
         entry = float(curr["Close"])
@@ -282,7 +270,6 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
             reason = "Bullish EMA Cross / Liquidity Sweep + Volume"
             signal = ("LONG 🟢", entry, sl, tp, reason, curr["Datetime"])
 
-    # SHORT SETUP: EMA9 < EMA20 లేదా Recent High Sweep + Bearish Close + Volume
     elif ((curr["Close"] < curr["EMA9"] < curr["EMA20"] and prev["Close"] >= prev["EMA9"]) or
           (curr["High"] > recent_high and curr["Close"] < recent_high and curr["Close"] < curr["Open"])) and vol_ok:
         entry = float(curr["Close"])
@@ -321,7 +308,7 @@ def format_and_send_alert(symbol, sig, is_crypto=False):
 # 8. BACKGROUND SCANNER THREAD (Stocks + 24/7 Crypto)
 # ==========================================================
 def is_nse_market_open(now_ist):
-    if now_ist.weekday() >= 5:  # శని, ఆది
+    if now_ist.weekday() >= 5:
         return False
     t = now_ist.strftime("%H:%M")
     return "09:15" <= t <= "15:25"
@@ -338,14 +325,12 @@ def scanner_loop():
                 DAILY_STATS["date"] = today_str
                 DAILY_STATS["signals"] = []
 
-            # 1) CRYPTO SCAN (24/7 — ఎలాంటి టైమ్ ఫిల్టర్ లేదు!)
             for sym in CRYPTO_PAIRS:
                 df = fetch_crypto_candles(sym, interval="5m", limit=120)
                 sig = generate_vn_sniper_signal(df, sym, is_crypto=True)
                 if sig:
                     format_and_send_alert(sym, sig, is_crypto=True)
 
-            # 2) NSE STOCKS SCAN (కేవలం 09:15 - 15:25 IST)
             if is_nse_market_open(now_ist):
                 for sym in STOCKS:
                     df = fetch_stock_candles(sym)
@@ -353,7 +338,6 @@ def scanner_loop():
                     if sig:
                         format_and_send_alert(sym, sig, is_crypto=False)
 
-            # 3) DAILY 3:20 PM IST AUDIT REPORT
             if now_ist.strftime("%H:%M") >= "15:20" and now_ist.weekday() < 5 and AUDIT_SENT_DATE != today_str:
                 AUDIT_SENT_DATE = today_str
                 count = len(DAILY_STATS["signals"])
@@ -370,11 +354,10 @@ def scanner_loop():
 
         time.sleep(SCAN_INTERVAL_SEC)
 
-# Start background thread
 threading.Thread(target=scanner_loop, daemon=True).start()
 
 # ==========================================================
-# 9. FLASK ROUTES (Health, Crypto Test, Time Machine)
+# 9. FLASK ROUTES
 # ==========================================================
 @app.route("/")
 @app.route("/ping")
@@ -403,7 +386,7 @@ def test_crypto():
 
 @app.route("/test_telegram")
 def test_telegram():
-    ok = send_telegram("✅ *VN-Sniper Pro* Telegram connection is working perfectly!")
+    ok = send_telegram("🔥 *VN-Sniper Pro* (Venkat & Nidhi Smart Engine) Telegram is Online!")
     return jsonify({"status": "OK" if ok else "ERROR"})
 
 @app.route("/time_machine")
