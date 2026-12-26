@@ -160,29 +160,76 @@ def get_news_mood(symbol_name):
         return "🟡 Neutral"
 
 # ==========================================================
-# 6. DATA FETCHERS (Binance Fix + yfinance)
+# 6. DATA FETCHERS (Binance -> KuCoin -> yfinance 3-Step Fallback)
 # ==========================================================
 def fetch_crypto_candles(symbol="BTCUSDT", interval="5m", limit=120):
-    """data-api.binance.vision వాడటం వల్ల Render లో 451 Geo-block రాదు."""
-    url = "https://data-api.binance.vision/api/v3/klines"
-    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    """
+    1) Binance Vision API
+    2) KuCoin Public API (Render US లో సాధారణంగా బ్లాక్ కాదు)
+    3) Yahoo Finance Fallback (ఉదా: BTC-USD)
+    """
+    # --- 1) Binance Vision ---
     try:
-        r = requests.get(url, params=params, timeout=10)
-        if r.status_code != 200:
-            print(f"[CRYPTO ERR] {symbol} HTTP {r.status_code}: {r.text[:100]}")
-            return None
-        data = r.json()
-        df = pd.DataFrame(data, columns=[
-            "OpenTime", "Open", "High", "Low", "Close", "Volume",
-            "CloseTime", "QAV", "Trades", "TBBAV", "TBQAV", "Ignore"
-        ])
-        for col in ["Open", "High", "Low", "Close", "Volume"]:
-            df[col] = df[col].astype(float)
-        df["Datetime"] = pd.to_datetime(df["OpenTime"], unit="ms", utc=True).dt.tz_convert(IST)
-        return df[["Datetime", "Open", "High", "Low", "Close", "Volume"]]
+        r = requests.get(
+            "https://data-api.binance.vision/api/v3/klines",
+            params={"symbol": symbol, "interval": interval, "limit": limit},
+            timeout=6
+        )
+        if r.status_code == 200:
+            data = r.json()
+            df = pd.DataFrame(data, columns=[
+                "OpenTime", "Open", "High", "Low", "Close", "Volume",
+                "CloseTime", "QAV", "Trades", "TBBAV", "TBQAV", "Ignore"
+            ])
+            for col in ["Open", "High", "Low", "Close", "Volume"]:
+                df[col] = df[col].astype(float)
+            df["Datetime"] = pd.to_datetime(df["OpenTime"], unit="ms", utc=True).dt.tz_convert(IST)
+            return df[["Datetime", "Open", "High", "Low", "Close", "Volume"]]
+        else:
+            print(f"[BINANCE ERR] {symbol} HTTP {r.status_code}")
     except Exception as e:
-        print(f"[CRYPTO EXC] {symbol}: {e}")
-        return None
+        print(f"[BINANCE EXC] {symbol}: {e}")
+
+    # --- 2) KuCoin Public API ---
+    try:
+        base = symbol.replace("USDT", "")
+        kc_sym = f"{base}-USDT"
+        kc_type = "5min" if interval == "5m" else "15min"
+        r = requests.get(
+            "https://api.kucoin.com/api/v1/market/candles",
+            params={"type": kc_type, "symbol": kc_sym},
+            timeout=8
+        )
+        if r.status_code == 200:
+            raw = r.json().get("data", [])
+            if raw:
+                df = pd.DataFrame(raw[:limit][::-1], columns=[
+                    "OpenTime", "Open", "Close", "High", "Low", "Volume", "Turnover"
+                ])
+                for col in ["Open", "High", "Low", "Close", "Volume"]:
+                    df[col] = df[col].astype(float)
+                df["Datetime"] = pd.to_datetime(df["OpenTime"].astype(int), unit="s", utc=True).dt.tz_convert(IST)
+                return df[["Datetime", "Open", "High", "Low", "Close", "Volume"]]
+        else:
+            print(f"[KUCOIN ERR] {kc_sym} HTTP {r.status_code}")
+    except Exception as e:
+        print(f"[KUCOIN EXC] {symbol}: {e}")
+
+    # --- 3) Yahoo Finance Fallback ---
+    try:
+        yf_sym = symbol.replace("USDT", "-USD")
+        df = yf.download(yf_sym, period="2d", interval="5m", progress=False)
+        if df is not None and not df.empty:
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            df = df.reset_index()
+            dt_col = "Datetime" if "Datetime" in df.columns else df.columns[0]
+            df["Datetime"] = pd.to_datetime(df[dt_col]).dt.tz_convert(IST)
+            return df[["Datetime", "Open", "High", "Low", "Close", "Volume"]].dropna().tail(limit)
+    except Exception as e:
+        print(f"[YF CRYPTO EXC] {symbol}: {e}")
+
+    return None
 
 def fetch_stock_candles(symbol):
     try:
@@ -345,7 +392,7 @@ def home():
 def test_crypto():
     df = fetch_crypto_candles("BTCUSDT", "5m", 5)
     if df is None:
-        return jsonify({"status": "ERROR", "msg": "Binance data fetch failed"}), 500
+        return jsonify({"status": "ERROR", "msg": "All crypto data sources failed"}), 500
     return jsonify({
         "status": "OK",
         "symbol": "BTCUSDT",
