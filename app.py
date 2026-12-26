@@ -12,6 +12,8 @@ import pytz
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
+application = app
+
 
 # ==========================================================
 # 1. CONFIGURATION (Render Environment Variables లో సెట్ చేయండి)
