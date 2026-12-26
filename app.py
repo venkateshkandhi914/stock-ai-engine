@@ -22,6 +22,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 CAPITAL = float(os.getenv("CAPITAL", "50000"))       # మీ క్యాపిటల్ (₹)
 RISK_PCT = float(os.getenv("RISK_PCT", "1.0"))       # ఒక ట్రేడ్‌కి రిస్క్ %
+USD_TO_INR = float(os.getenv("USD_TO_INR", "85.0"))  # Crypto రిస్క్ కన్వర్షన్ రేటు
 SCAN_INTERVAL_SEC = 300                              # ప్రతి 5 నిమిషాలకు స్కాన్
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -108,20 +109,31 @@ def run_time_machine(win_rate_pct=45.0, avg_win_r=2.0, avg_loss_r=-1.0,
     }
 
 # ==========================================================
-# 4. RISK & BUDGET MANAGER
+# 4. RISK & BUDGET MANAGER (INR <-> USD Fixed)
 # ==========================================================
-def calculate_position_size(capital, risk_pct, entry_price, sl_price, is_crypto=False):
-    risk_amount = capital * (risk_pct / 100.0)
+def calculate_position_size(capital, risk_pct, entry_price, sl_price, is_crypto=False, usd_to_inr=85.0):
+    risk_inr = capital * (risk_pct / 100.0)
     sl_diff = abs(entry_price - sl_price)
     if sl_diff <= 0:
-        return {"qty": 0, "risk_amount": round(risk_amount, 2), "sl_distance": 0}
-    raw_qty = risk_amount / sl_diff
-    qty = round(raw_qty, 4) if is_crypto else max(1, int(raw_qty))
-    return {
-        "qty": qty,
-        "risk_amount": round(risk_amount, 2),
-        "sl_distance": round(sl_diff, 4 if is_crypto else 2)
-    }
+        return {"qty": 0, "risk_inr": round(risk_inr, 2), "risk_usd": 0.0, "sl_distance": 0}
+
+    if is_crypto:
+        risk_usd = risk_inr / usd_to_inr
+        qty = round(risk_usd / sl_diff, 4)
+        return {
+            "qty": qty,
+            "risk_inr": round(risk_inr, 2),
+            "risk_usd": round(risk_usd, 2),
+            "sl_distance": round(sl_diff, 4)
+        }
+    else:
+        qty = max(1, int(risk_inr / sl_diff))
+        return {
+            "qty": qty,
+            "risk_inr": round(risk_inr, 2),
+            "risk_usd": 0.0,
+            "sl_distance": round(sl_diff, 2)
+        }
 
 # ==========================================================
 # 5. NEWS MONITOR (Free Google News RSS - Non-blocking)
@@ -287,9 +299,15 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
 def format_and_send_alert(symbol, sig, is_crypto=False):
     direction, entry, sl, tp, reason, ts = sig
     prec = 4 if is_crypto else 2
-    pos = calculate_position_size(CAPITAL, RISK_PCT, entry, sl, is_crypto=is_crypto)
+    pos = calculate_position_size(CAPITAL, RISK_PCT, entry, sl, is_crypto=is_crypto, usd_to_inr=USD_TO_INR)
     news_mood = get_news_mood(symbol)
     tag = "CRYPTO 24/7" if is_crypto else "NSE INTRADAY"
+
+    risk_text = (
+        f"Qty = `{pos['qty']}` (Risk ₹{pos['risk_inr']} / ~${pos['risk_usd']})"
+        if is_crypto else
+        f"Qty = `{pos['qty']}` (Risk ₹{pos['risk_inr']})"
+    )
 
     msg = (
         f"🎯 *VN-SNIPER PRO | {tag}*\n"
@@ -297,7 +315,7 @@ def format_and_send_alert(symbol, sig, is_crypto=False):
         f"⏰ *Time:* {ts.strftime('%d-%b %H:%M IST')}\n"
         f"💰 *Entry:* `{round(entry, prec)}`\n"
         f"🛑 *SL:* `{round(sl, prec)}` | 🎯 *TP (1:2):* `{round(tp, prec)}`\n"
-        f"🛡️ *Risk Manager:* Qty = `{pos['qty']}` (Risk ₹{pos['risk_amount']})\n"
+        f"🛡️ *Risk Manager:* {risk_text}\n"
         f"📰 *News Mood:* {news_mood}\n"
         f"💡 *Reason:* {reason}"
     )
