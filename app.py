@@ -60,6 +60,8 @@ TODAY_TRADES = []
 CRYPTO_24H_TRADES = []
 STATS_DATE = ""
 AUDIT_SENT_DATE = ""
+LAST_SCAN_TIME = "Not yet scanned"
+LAST_SCAN_SIGNALS = 0
 
 # ==========================================================
 # 2. TELEGRAM HELPER
@@ -282,8 +284,10 @@ def fetch_crypto_daily_pivots(symbol="BTCUSDT", prec=2):
             raw = r.json()
             if len(raw) >= 2:
                 prev = raw[-2]
-                df_d = pd.DataFrame([{"High": float(prev[2]), "Low": float(prev[3]), "Close": float(prev[4])},
-                                     {"High": float(raw[-1][2]), "Low": float(raw[-1][3]), "Close": float(raw[-1][4])}])
+                df_d = pd.DataFrame([
+                    {"High": float(prev[2]), "Low": float(prev[3]), "Close": float(prev[4])},
+                    {"High": float(raw[-1][2]), "Low": float(raw[-1][3]), "Close": float(raw[-1][4])}
+                ])
                 return calculate_daily_pivots_from_df(df_d, prec=prec)
     except Exception:
         pass
@@ -316,10 +320,11 @@ def fetch_yf_daily(symbol, period="10d"):
         return None
 
 # ==========================================================
-# 9. STRICT SIGNAL ENGINE (VN-SNIPER PRO)
+# 9. STRICT SIGNAL ENGINE (VN_SNIPER + PDH_VOL + COMBINED)
+#    9:15 AM IST నుండే PDH_VOL సిగ్నల్స్ వస్తాయి
 # ==========================================================
-def generate_vn_sniper_signal(df, symbol, category="STOCK"):
-    if df is None or len(df) < 60:
+def generate_vn_sniper_signal(df, symbol, category="STOCK", df_daily=None):
+    if df is None or len(df) < 25:
         return None
 
     df = df.copy()
@@ -332,103 +337,148 @@ def generate_vn_sniper_signal(df, symbol, category="STOCK"):
 
     curr = df.iloc[-2]
     prev = df.iloc[-3]
-    recent_low = df["Low"].iloc[-12:-2].min()
-    recent_high = df["High"].iloc[-12:-2].max()
 
     candle_key = f"{symbol}_{curr['Datetime']}"
     if LAST_ALERT.get(symbol) == candle_key:
         return None
 
-    atr = float(curr["ATR"]) if pd.notna(curr["ATR"]) and curr["ATR"] > 0 else float(curr["Close"]) * 0.003
+    entry = float(curr["Close"])
+    c_high = float(curr["High"])
+    c_low = float(curr["Low"])
+    c_open = float(curr["Open"])
+    c_vol = float(curr["Volume"])
+    vol_sma = float(curr["VolSMA"]) if pd.notna(curr["VolSMA"]) else 0.0
+
+    # A. PDH / PDL Sweep + Volume > 20 SMA (9:15 AM నుండే యాక్టివ్)
+    pdh, pdl = None, None
+    if df_daily is not None and len(df_daily) >= 2:
+        pdh = float(df_daily.iloc[-2]["High"])
+        pdl = float(df_daily.iloc[-2]["Low"])
+
+    vol_pdh_ok = True if category == "INDEX" else (vol_sma > 0 and c_vol > vol_sma)
+    pdh_long = (pdl is not None) and (c_low < pdl) and (entry > pdl) and vol_pdh_ok
+    pdh_short = (pdh is not None) and (c_high > pdh) and (entry < pdh) and vol_pdh_ok
+
+    # B. VN-Sniper Pro (కనీసం 60 క్యాండిల్స్ ఉన్నప్పుడు మాత్రమే)
+    vn_long = False
+    vn_short = False
     rsi = float(curr["RSI"]) if pd.notna(curr["RSI"]) else 50.0
-    body = abs(float(curr["Close"]) - float(curr["Open"]))
-    body_ok = body >= 0.4 * atr
+    if len(df) >= 60:
+        recent_low = df["Low"].iloc[-12:-2].min()
+        recent_high = df["High"].iloc[-12:-2].max()
+        atr = float(curr["ATR"]) if pd.notna(curr["ATR"]) and curr["ATR"] > 0 else entry * 0.003
+        body_ok = abs(entry - c_open) >= 0.4 * atr
+        vol_sniper_ok = True if category == "INDEX" else (vol_sma > 0 and c_vol >= 1.5 * vol_sma)
 
-    if category == "INDEX":
-        vol_ok = True
-        vol_mult = 1.5
-        min_risk_pct = 0.002
-    elif category == "CRYPTO":
-        vol_mult = 1.5
-        vol_ok = (curr["VolSMA"] > 0) and (curr["Volume"] >= vol_mult * curr["VolSMA"])
-        min_risk_pct = 0.005
-    else:
-        vol_mult = 1.5
-        vol_ok = (curr["VolSMA"] > 0) and (curr["Volume"] >= vol_mult * curr["VolSMA"])
-        min_risk_pct = 0.004
+        trend_bull = (curr["EMA9"] > curr["EMA20"] > curr["EMA50"]) and (entry > curr["EMA50"])
+        trend_bear = (curr["EMA9"] < curr["EMA20"] < curr["EMA50"]) and (entry < curr["EMA50"])
 
-    min_risk = float(curr["Close"]) * min_risk_pct
+        ema_cross_bull = (entry > curr["EMA9"]) and (float(prev["Close"]) <= float(prev["EMA9"]))
+        sweep_bull = (c_low < recent_low) and (entry > recent_low) and (entry > c_open)
 
-    trend_bull = (curr["EMA9"] > curr["EMA20"] > curr["EMA50"]) and (curr["Close"] > curr["EMA50"])
-    trend_bear = (curr["EMA9"] < curr["EMA20"] < curr["EMA50"]) and (curr["Close"] < curr["EMA50"])
+        ema_cross_bear = (entry < curr["EMA9"]) and (float(prev["Close"]) >= float(prev["EMA9"]))
+        sweep_bear = (c_high > recent_high) and (entry < recent_high) and (entry < c_open)
 
-    ema_cross_bull = (curr["Close"] > curr["EMA9"]) and (prev["Close"] <= prev["EMA9"])
-    sweep_bull = (curr["Low"] < recent_low) and (curr["Close"] > recent_low) and (curr["Close"] > curr["Open"])
+        vn_long = trend_bull and (ema_cross_bull or sweep_bull) and vol_sniper_ok and body_ok and (55.0 <= rsi <= 78.0)
+        vn_short = trend_bear and (ema_cross_bear or sweep_bear) and vol_sniper_ok and body_ok and (22.0 <= rsi <= 45.0)
 
-    ema_cross_bear = (curr["Close"] < curr["EMA9"]) and (prev["Close"] >= prev["EMA9"])
-    sweep_bear = (curr["High"] > recent_high) and (curr["Close"] < recent_high) and (curr["Close"] < curr["Open"])
+    # C. స్ట్రాటజీ వర్గీకరణ: VN_SNIPER / PDH_VOL / COMBINED
+    min_risk_pct = 0.002 if category == "INDEX" else (0.005 if category == "CRYPTO" else 0.004)
+    min_risk = entry * min_risk_pct
 
     signal = None
-    if trend_bull and (ema_cross_bull or sweep_bull) and vol_ok and body_ok and (55.0 <= rsi <= 78.0):
-        entry = float(curr["Close"])
-        raw_sl = float(min(curr["Low"], prev["Low"]))
-        risk = max(entry - raw_sl, min_risk)
-        sl = entry - risk
-        tp = entry + (2.0 * risk)
-        setup_txt = "Sweep+EMA50" if sweep_bull else "EMA9/20/50 Cross"
-        reason = f"{setup_txt} | RSI {round(rsi, 1)}" + ("" if category == "INDEX" else f" | Vol>={vol_mult}x")
-        signal = ("LONG", entry, sl, tp, reason, curr["Datetime"])
+    if (vn_long and pdh_long) or (vn_short and pdh_short):
+        direction = "LONG" if vn_long else "SHORT"
+        tag = "COMBINED"
+        if direction == "LONG":
+            raw_sl = float(min(c_low, prev["Low"]))
+            risk = max(entry - raw_sl, min_risk)
+            sl = entry - risk
+            tp = pdh if (pdh and pdh > entry + risk) else (entry + 2.0 * risk)
+        else:
+            raw_sl = float(max(c_high, prev["High"]))
+            risk = max(raw_sl - entry, min_risk)
+            sl = entry + risk
+            tp = pdl if (pdl and pdl < entry - risk) else (entry - 2.0 * risk)
+        reason = f"VN_SNIPER + PDH/PDL Sweep | RSI {round(rsi, 1)} | Vol>20SMA"
+        signal = (direction, entry, sl, tp, reason, curr["Datetime"], tag)
 
-    elif trend_bear and (ema_cross_bear or sweep_bear) and vol_ok and body_ok and (22.0 <= rsi <= 45.0):
-        entry = float(curr["Close"])
-        raw_sl = float(max(curr["High"], prev["High"]))
-        risk = max(raw_sl - entry, min_risk)
-        sl = entry + risk
-        tp = entry - (2.0 * risk)
-        setup_txt = "Sweep+EMA50" if sweep_bear else "EMA9/20/50 Cross"
-        reason = f"{setup_txt} | RSI {round(rsi, 1)}" + ("" if category == "INDEX" else f" | Vol>={vol_mult}x")
-        signal = ("SHORT", entry, sl, tp, reason, curr["Datetime"])
+    elif vn_long or vn_short:
+        direction = "LONG" if vn_long else "SHORT"
+        tag = "VN_SNIPER"
+        if direction == "LONG":
+            raw_sl = float(min(c_low, prev["Low"]))
+            risk = max(entry - raw_sl, min_risk)
+            sl, tp = entry - risk, entry + (2.0 * risk)
+        else:
+            raw_sl = float(max(c_high, prev["High"]))
+            risk = max(raw_sl - entry, min_risk)
+            sl, tp = entry + risk, entry - (2.0 * risk)
+        reason = f"EMA9/20/50 + RSI {round(rsi, 1)}" + ("" if category == "INDEX" else " | Vol>=1.5x")
+        signal = (direction, entry, sl, tp, reason, curr["Datetime"], tag)
+
+    elif pdh_long or pdh_short:
+        direction = "LONG" if pdh_long else "SHORT"
+        tag = "PDH_VOL"
+        if direction == "LONG":
+            risk = entry - c_low
+            if risk > 0 and pdh and pdh > entry:
+                sl, tp = c_low, pdh
+                reason = "PDL Sweep Reclaim" + ("" if category == "INDEX" else " | Vol>20SMA")
+                signal = ("LONG", entry, sl, tp, reason, curr["Datetime"], tag)
+        else:
+            risk = c_high - entry
+            if risk > 0 and pdl and pdl < entry:
+                sl, tp = c_high, pdl
+                reason = "PDH Sweep Reject" + ("" if category == "INDEX" else " | Vol>20SMA")
+                signal = ("SHORT", entry, sl, tp, reason, curr["Datetime"], tag)
 
     if signal:
         LAST_ALERT[symbol] = candle_key
     return signal
 
-def format_and_send_alert(symbol, sig, df, category="STOCK"):
-    direction, entry, sl, tp, reason, ts = sig
+def format_and_send_alert(symbol, sig, df, category="STOCK", df_daily=None):
+    direction, entry, sl, tp, reason, ts, strategy_tag = sig
     prec = 4 if category == "CRYPTO" else 2
+
+    if strategy_tag == "COMBINED":
+        head_badge = "🟣 *COMBINED (VN_SNIPER + PDH_VOL)* 🟣"
+    elif strategy_tag == "PDH_VOL":
+        head_badge = "🟠 *PDH_VOL (PDH/PDL Sweep + Vol)* 🟠"
+    else:
+        head_badge = "🔵 *VN_SNIPER PRO* 🔵"
 
     if category == "CRYPTO":
         sr = fetch_crypto_daily_pivots(symbol, prec=prec) or calculate_support_resistance(df, prec=prec)
     else:
-        df_d = fetch_yf_daily(symbol, period="10d")
-        sr = calculate_support_resistance(df, df_daily=df_d, prec=prec)
+        if df_daily is None:
+            df_daily = fetch_yf_daily(symbol, period="10d")
+        sr = calculate_support_resistance(df, df_daily=df_daily, prec=prec)
 
     news_mood = get_news_mood(symbol)
-
     sr_text = (
         f"📉 *1D Support:* S1 `{sr['s1']}` | S2 `{sr['s2']}`\n"
         f"📈 *1D Resistance:* R1 `{sr['r1']}` | R2 `{sr['r2']}`\n"
         if sr else ""
     )
 
+    pos = calculate_position_size(CAPITAL, RISK_PCT, entry, sl, category=category)
     if category == "INDEX":
         meta = INDICES[symbol]
         atm_strike = int(round(entry / meta["step"]) * meta["step"])
         opt_type = "CALL (CE) BUY 🟢" if direction == "LONG" else "PUT (PE) BUY 🔴"
-        display_name = meta["name"]
         msg = (
-            f"🔥 *VN-SNIPER PRO | OPTIONS BUYING*\n"
-            f"📌 *Index:* `{display_name}` | *{opt_type}*\n"
+            f"{head_badge}\n"
+            f"📌 *Index:* `{meta['name']}` | *{opt_type}*\n"
             f"🎯 *Suggested Strike:* `{atm_strike} {'CE' if direction == 'LONG' else 'PE'}` (ATM)\n"
             f"⏰ *Time:* {ts.strftime('%d-%b %H:%M IST')}\n"
             f"💰 *Spot Entry:* `{round(entry, 2)}`\n"
-            f"🛑 *Spot SL:* `{round(sl, 2)}` | 🎯 *Spot TP (1:2):* `{round(tp, 2)}`\n"
+            f"🛑 *Spot SL:* `{round(sl, 2)}` | 🎯 *Spot TP:* `{round(tp, 2)}`\n"
             f"{sr_text}"
             f"📰 *Mood:* {news_mood}\n"
             f"💡 *Reason:* {reason}"
         )
     else:
-        pos = calculate_position_size(CAPITAL, RISK_PCT, entry, sl, category=category)
         tag = "CRYPTO 24/7" if category == "CRYPTO" else "NSE INTRADAY"
         dir_emoji = "LONG 🟢" if direction == "LONG" else "SHORT 🔴"
         risk_text = (
@@ -437,11 +487,12 @@ def format_and_send_alert(symbol, sig, df, category="STOCK"):
             f"Qty = `{pos['qty']}` (Risk ₹{pos['risk_inr']})"
         )
         msg = (
-            f"🎯 *VN-SNIPER PRO | {tag}*\n"
+            f"{head_badge}\n"
+            f"🏷️ *Segment:* `{tag}`\n"
             f"📌 *Symbol:* `{symbol}` | *{dir_emoji}*\n"
             f"⏰ *Time:* {ts.strftime('%d-%b %H:%M IST')}\n"
             f"💰 *Entry:* `{round(entry, prec)}`\n"
-            f"🛑 *SL:* `{round(sl, prec)}` | 🎯 *TP (1:2):* `{round(tp, prec)}`\n"
+            f"🛑 *SL:* `{round(sl, prec)}` | 🎯 *TP:* `{round(tp, prec)}`\n"
             f"{sr_text}"
             f"🛡️ *Risk Manager:* {risk_text}\n"
             f"📰 *News Mood:* {news_mood}\n"
@@ -451,19 +502,22 @@ def format_and_send_alert(symbol, sig, df, category="STOCK"):
     send_telegram(msg)
     trade_obj = {
         "category": category,
+        "strategy": strategy_tag,
         "symbol": symbol,
         "direction": direction,
         "entry": entry,
         "sl": sl,
         "tp": tp,
-        "ts": time.time()
+        "entry_ts": ts,
+        "ts": time.time(),
+        "risk_inr": pos["risk_inr"]
     }
     TODAY_TRADES.append(trade_obj)
     if category == "CRYPTO":
         CRYPTO_24H_TRADES.append(trade_obj)
 
 # ==========================================================
-# 10. SEPARATE 3:20 PM IST AUDIT REPORT (TP/SL ACCURATE)
+# 10. SEPARATE 3:20 PM IST AUDIT REPORT (కలర్స్ + ₹ అమౌంట్)
 # ==========================================================
 def send_separate_320_audit():
     now_ts = time.time()
@@ -471,65 +525,130 @@ def send_separate_320_audit():
     crypto_trades = [t for t in CRYPTO_24H_TRADES if t.get("ts", now_ts) >= cutoff_24h]
 
     today_str = datetime.now(IST).strftime("%d-%b-%Y")
-    buckets = {"INDEX": [], "STOCK": [], "CRYPTO": []}
+    buckets = {
+        "INDEX": [],
+        "INDEX_SELL": [],
+        "STOCK": [],
+        "CRYPTO": crypto_trades
+    }
     for t in TODAY_TRADES:
-        if t["category"] != "CRYPTO":
+        if t["category"] in ("INDEX", "INDEX_SELL", "STOCK"):
             buckets[t["category"]].append(t)
-    buckets["CRYPTO"] = crypto_trades
 
     def evaluate_bucket(trades, label):
         if not trades:
-            return f"*{label}:* సిగ్నల్స్ లేవు."
+            return f"*{label}*\n  సిగ్నల్స్ లేవు. | 💵 *Net P&L:* `₹0.00`"
+
         wins = losses = open_cnt = 0
+        net_pnl_inr = 0.0
         for t in trades:
             sym = t["symbol"]
-            df = fetch_crypto_candles(sym, "5m", 60) if t["category"] == "CRYPTO" else fetch_yf_candles(sym, "1d", "5m")
+            df = fetch_crypto_candles(sym, "5m", 120) if t["category"] == "CRYPTO" else fetch_yf_candles(sym, "2d", "5m")
             if df is None or df.empty:
                 open_cnt += 1
                 continue
-            highs = df["High"].max()
-            lows = df["Low"].min()
-            if t["direction"] == "LONG":
-                if highs >= t["tp"]:
-                    wins += 1
-                elif lows <= t["sl"]:
-                    losses += 1
+
+            entry_ts = t.get("entry_ts")
+            if entry_ts is not None:
+                df = df[df["Datetime"] > entry_ts]
+
+            if df.empty:
+                open_cnt += 1
+                continue
+
+            entry, sl, tp = t["entry"], t["sl"], t["tp"]
+            risk_per_unit = abs(entry - sl)
+            risk_inr = t.get("risk_inr", CAPITAL * (RISK_PCT / 100.0))
+
+            outcome = "OPEN"
+            for _, row in df.iterrows():
+                h, l = float(row["High"]), float(row["Low"])
+                if t["direction"] == "LONG":
+                    if l <= sl:
+                        outcome = "SL"
+                        break
+                    if h >= tp:
+                        outcome = "TP"
+                        break
                 else:
-                    open_cnt += 1
+                    if h >= sl:
+                        outcome = "SL"
+                        break
+                    if l <= tp:
+                        outcome = "TP"
+                        break
+
+            if outcome == "TP":
+                wins += 1
+                rr = (abs(tp - entry) / risk_per_unit) if risk_per_unit > 0 else 2.0
+                net_pnl_inr += risk_inr * rr
+            elif outcome == "SL":
+                losses += 1
+                net_pnl_inr -= risk_inr
             else:
-                if lows <= t["tp"]:
-                    wins += 1
-                elif highs >= t["sl"]:
-                    losses += 1
-                else:
-                    open_cnt += 1
+                open_cnt += 1
 
         closed = wins + losses
         wr = round((wins / closed) * 100.0, 1) if closed > 0 else 0.0
+        pnl_sign = "+" if net_pnl_inr >= 0 else "-"
         return (
             f"*{label}*\n"
             f"  Total: `{len(trades)}` | ✅ TP Wins: `{wins}` | ❌ SL Losses: `{losses}` | ⏳ Open: `{open_cnt}`\n"
-            f"  🎯 *Win Rate (Closed):* `{wr}%`"
+            f"  🎯 *Win Rate:* `{wr}%` | 💵 *Est. P&L:* `{pnl_sign}₹{abs(round(net_pnl_inr, 2))}`"
         )
 
     report = (
         f"📊 *VN-SNIPER PRO — 3:20 PM Audit* ({today_str})\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"{evaluate_bucket(buckets['INDEX'], '1️⃣ OPTIONS BUYING (NIFTY & BANKNIFTY)')}\n\n"
-        f"{evaluate_bucket(buckets['STOCK'], '2️⃣ NSE STOCKS (Custom + Nifty50 + Next50)')}\n\n"
-        f"{evaluate_bucket(buckets['CRYPTO'], '3️⃣ CRYPTO 24H (Top 7 Coins)')}\n"
+        f"{evaluate_bucket(buckets['INDEX'], '🟢 OPTIONS BUYING (NIFTY & BANKNIFTY)')}\n\n"
+        f"{evaluate_bucket(buckets['INDEX_SELL'], '🔴 OPTIONS SELLING')}\n\n"
+        f"{evaluate_bucket(buckets['STOCK'], '🟡 NSE STOCKS (Custom + Nifty50 + Next50)')}\n\n"
+        f"{evaluate_bucket(buckets['CRYPTO'], '🍇🔵 CRYPTO 24H (Top 7 Coins)')}\n"
         f"━━━━━━━━━━━━━━━━━━"
     )
     send_telegram(report)
 
 # ==========================================================
-# 11. BACKGROUND SCANNER THREAD
+# 11. SINGLE SCAN RUNNER & BACKGROUND SCANNER THREAD
 # ==========================================================
 def is_nse_market_open(now_ist):
     if now_ist.weekday() >= 5:
         return False
     t = now_ist.strftime("%H:%M")
     return "09:15" <= t <= "15:25"
+
+def run_single_scan(force_nse=False):
+    global LAST_SCAN_TIME, LAST_SCAN_SIGNALS
+    now_ist = datetime.now(IST)
+    signals_found = 0
+
+    for sym in CRYPTO_PAIRS:
+        df = fetch_crypto_candles(sym, "5m", 120)
+        sig = generate_vn_sniper_signal(df, sym, category="CRYPTO")
+        if sig:
+            format_and_send_alert(sym, sig, df, category="CRYPTO")
+            signals_found += 1
+
+    if force_nse or is_nse_market_open(now_ist):
+        for idx_sym in INDICES:
+            df = fetch_yf_candles(idx_sym, "5d", "5m")
+            df_d = fetch_yf_daily(idx_sym, period="10d")
+            sig = generate_vn_sniper_signal(df, idx_sym, category="INDEX", df_daily=df_d)
+            if sig:
+                format_and_send_alert(idx_sym, sig, df, category="INDEX", df_daily=df_d)
+                signals_found += 1
+
+        for sym in STOCKS:
+            df = fetch_yf_candles(sym, "5d", "5m")
+            df_d = fetch_yf_daily(sym, period="10d")
+            sig = generate_vn_sniper_signal(df, sym, category="STOCK", df_daily=df_d)
+            if sig:
+                format_and_send_alert(sym, sig, df, category="STOCK", df_daily=df_d)
+                signals_found += 1
+
+    LAST_SCAN_TIME = now_ist.strftime("%d-%b %H:%M:%S IST")
+    LAST_SCAN_SIGNALS = signals_found
+    return signals_found
 
 def scanner_loop():
     global STATS_DATE, AUDIT_SENT_DATE, CRYPTO_24H_TRADES
@@ -546,24 +665,7 @@ def scanner_loop():
                 cutoff = time.time() - 86400
                 CRYPTO_24H_TRADES = [t for t in CRYPTO_24H_TRADES if t.get("ts", 0) >= cutoff]
 
-            for sym in CRYPTO_PAIRS:
-                df = fetch_crypto_candles(sym, "5m", 120)
-                sig = generate_vn_sniper_signal(df, sym, category="CRYPTO")
-                if sig:
-                    format_and_send_alert(sym, sig, df, category="CRYPTO")
-
-            if is_nse_market_open(now_ist):
-                for idx_sym in INDICES:
-                    df = fetch_yf_candles(idx_sym, "5d", "5m")
-                    sig = generate_vn_sniper_signal(df, idx_sym, category="INDEX")
-                    if sig:
-                        format_and_send_alert(idx_sym, sig, df, category="INDEX")
-
-                for sym in STOCKS:
-                    df = fetch_yf_candles(sym, "5d", "5m")
-                    sig = generate_vn_sniper_signal(df, sym, category="STOCK")
-                    if sig:
-                        format_and_send_alert(sym, sig, df, category="STOCK")
+            run_single_scan(force_nse=False)
 
             if now_ist.strftime("%H:%M") >= "15:20" and now_ist.weekday() < 5 and AUDIT_SENT_DATE != today_str:
                 AUDIT_SENT_DATE = today_str
@@ -577,7 +679,7 @@ def scanner_loop():
 threading.Thread(target=scanner_loop, daemon=True).start()
 
 # ==========================================================
-# 12. FLASK ROUTES
+# 12. FLASK ROUTES (/scan ఫిక్స్‌తో సహా)
 # ==========================================================
 @app.route("/")
 @app.route("/ping")
@@ -586,9 +688,28 @@ def home():
     return jsonify({
         "status": "VN-Sniper Pro is LIVE",
         "time_ist": now_ist,
+        "last_scan_time": LAST_SCAN_TIME,
+        "last_scan_signals": LAST_SCAN_SIGNALS,
         "indices": list(INDICES.keys()),
         "stocks_count": len(STOCKS),
         "crypto_pairs": CRYPTO_PAIRS,
+        "today_trades": len(TODAY_TRADES),
+        "crypto_24h_trades": len(CRYPTO_24H_TRADES)
+    })
+
+@app.route("/scan", methods=["GET", "POST"])
+def manual_scan():
+    now_ist = datetime.now(IST).strftime("%d-%b %H:%M:%S IST")
+    market_open = is_nse_market_open(datetime.now(IST))
+    # యాప్‌లో SCAN నొక్కితే 404 రాకుండా బ్యాక్‌గ్రౌండ్‌లో స్కాన్ ట్రిగ్గర్ చేసి వెంటనే స్టేటస్ ఇస్తుంది
+    threading.Thread(target=run_single_scan, kwargs={"force_nse": False}, daemon=True).start()
+    return jsonify({
+        "status": "OK",
+        "message": "Scan Started Successfully!",
+        "time_ist": now_ist,
+        "nse_market_open": market_open,
+        "last_scan_time": LAST_SCAN_TIME,
+        "last_scan_signals": LAST_SCAN_SIGNALS,
         "today_trades": len(TODAY_TRADES),
         "crypto_24h_trades": len(CRYPTO_24H_TRADES)
     })
@@ -614,7 +735,7 @@ def test_audit():
 
 @app.route("/test_telegram")
 def test_telegram():
-    ok = send_telegram("🔥 *VN-Sniper Pro* (Strict Filter + 1D Pivots + TP/SL Audit) Online!")
+    ok = send_telegram("🔥 *VN-Sniper Pro* (VN_SNIPER + PDH_VOL + COMBINED | /scan Fixed | Colored Audit) Online!")
     return jsonify({"status": "OK" if ok else "ERROR"})
 
 @app.route("/time_machine")
