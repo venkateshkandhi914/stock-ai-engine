@@ -10,8 +10,6 @@ import pytz
 from flask import Flask, jsonify
 
 app = Flask(__name__)
-application = app
-
 
 # ==================== CONFIG & ENV ====================
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -80,7 +78,7 @@ def calc_pivots(prev_high, prev_low, prev_close):
     return round(s1, 2), round(s2, 2), round(r1, 2), round(r2, 2)
 
 
-# ==================== HISTORICAL BIAS (EXACT BACKTEST LOGIC) ====================
+# ==================== HISTORICAL BIAS (15 DAYS, UP & DOWN) ====================
 def get_hist_bias(df, idx, trend_val="UP", window=6, lookahead=6, max_range_pct=0.60, move_thresh=0.15, min_hist=3, min_prob=55.0):
     trends = df["Trend"].values
     highs = df["High"].values
@@ -88,7 +86,7 @@ def get_hist_bias(df, idx, trend_val="UP", window=6, lookahead=6, max_range_pct=
     closes = df["Close"].values
     idx_times = df.index
 
-    start_i = max(25, idx - 750)  # గత ~10 ట్రేడింగ్ రోజులు
+    start_i = max(25, idx - 1125)  # గత ~15 ట్రేడింగ్ రోజులు (75 * 15)
     max_i = idx - lookahead - 2
     if max_i <= start_i:
         return None
@@ -136,6 +134,7 @@ def get_hist_bias(df, idx, trend_val="UP", window=6, lookahead=6, max_range_pct=
 
     return {
         "side": best_side,
+        "trend": trend_val,
         "prob": round(win_prob, 1),
         "up_cnt": up_cnt,
         "down_cnt": down_cnt,
@@ -220,12 +219,13 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
     pdh_buy = bull_trend and (l < pdl and c > pdl)
     pdh_sell = bear_trend and (h > pdh and c < pdh)
 
-    # SETUP 2: UP Trend + Sideways (చివరి 6 క్యాండిల్స్ <= 0.60%) + Hist Bias + Vol>20SMA + VWAP
+    # SETUP 2: UP లేదా DOWN Trend + Sideways (చివరి 6 క్యాండిల్స్ <= 0.60%) + 15d Hist Bias + Vol>20SMA + VWAP
     c_win_high = float(df["High"].iloc[idx - 5 : idx + 1].max())
     c_win_low = float(df["Low"].iloc[idx - 5 : idx + 1].min())
     range_pct = (c_win_high - c_win_low) / c * 100.0 if c > 0 else 99.0
-    is_up_sideways = (last["Trend"] == "UP") and (range_pct <= 0.60)
-    hist = get_hist_bias(df, idx, trend_val="UP") if is_up_sideways else None
+    current_trend = last["Trend"]
+    is_sideways = (current_trend in ["UP", "DOWN"]) and (range_pct <= 0.60)
+    hist = get_hist_bias(df, idx, trend_val=current_trend) if is_sideways else None
 
     chosen = None
     raw_sl_ref = None
@@ -243,15 +243,15 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
     elif hist is not None:
         if hist["side"] == "BUY" and c > vwap_val:
             chosen, raw_sl_ref = "BUY", c_win_low
-            setup_tag = f"⭐ Prev UP + Vol>20SMA + Above VWAP (Range {round(range_pct,2)}%)"
+            setup_tag = f"⭐ {current_trend} Trend Sideways → Prev UP + Vol>20SMA + Above VWAP (Range {round(range_pct,2)}%)"
             stars = hist["stars"]
-            hist_summary = f"{hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
+            hist_summary = f"15d {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
             prev_times = hist["prev_times"]
         elif hist["side"] == "SELL" and c < vwap_val:
             chosen, raw_sl_ref = "SELL", c_win_high
-            setup_tag = f"⭐ Prev DOWN + Vol>20SMA + Below VWAP (Range {round(range_pct,2)}%)"
+            setup_tag = f"⭐ {current_trend} Trend Sideways → Prev DOWN + Vol>20SMA + Below VWAP (Range {round(range_pct,2)}%)"
             stars = hist["stars"]
-            hist_summary = f"{hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
+            hist_summary = f"15d {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
             prev_times = hist["prev_times"]
 
     if not chosen:
@@ -291,7 +291,7 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
 # ==================== CRYPTO DATA FETCHER ====================
 def fetch_crypto_5m(symbol):
     try:
-        url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=5m&limit=500"
+        url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=5m&limit=1000"
         r = requests.get(url, timeout=8)
         if r.status_code == 200:
             data = r.json()
@@ -317,13 +317,13 @@ def scan_all_markets():
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     alerts = []
     try:
-        # 1. Stocks Scan (10 రోజుల 5m డేటా -> ఒక్కో స్టాక్ విడివిడిగా + gc.collect)
+        # 1. Stocks Scan (15 రోజుల 5m డేటా -> ఒక్కో స్టాక్ విడివిడిగా + gc.collect)
         for sym in STOCKS:
             if not can_alert_today(sym, today_str):
                 continue
             df = None
             try:
-                df = yf.download(sym, period="10d", interval="5m", progress=False, auto_adjust=False)
+                df = yf.download(sym, period="15d", interval="5m", progress=False, auto_adjust=False)
                 res = generate_vn_sniper_signal(df, sym, is_crypto=False)
                 if res:
                     mark_alerted_today(sym, today_str)
@@ -391,12 +391,11 @@ def scan_all_markets():
 @app.route("/")
 def home():
     return jsonify({
-        "app": "VN-Sniper Pro v5 (Combined Backtest-Proven)",
-        "strategy": "PDH/PDL Sweep + UP/Sideways (⭐ Prev UP/DOWN) + Vol>20SMA + VWAP",
-        "memory_fix": "Single-symbol 10d fetch + gc.collect() + scan_lock",
+        "app": "VN-Sniper Pro v5 (Combined Backtest-Proven - 15d UP/DOWN)",
+        "strategy": "PDH/PDL Sweep + UP/DOWN Sideways (⭐ Prev UP/DOWN) + Vol>20SMA + VWAP",
+        "memory_fix": "Single-symbol 15d fetch + gc.collect() + scan_lock",
         "time_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
     })
-
 
 
 @app.route("/scan")
@@ -406,7 +405,7 @@ def run_scan():
 
 @app.route("/test_telegram")
 def test_telegram():
-    ok = send_telegram("✅ <b>VN-Sniper Pro v5 Test:</b> Combined Backtest-Proven Engine + Render Memory Fix Active!")
+    ok = send_telegram("✅ <b>VN-Sniper Pro v5 Test:</b> 15d UP/DOWN Sideways + Combined Engine + Render Memory Fix Active!")
     return jsonify({"telegram_sent": ok})
 
 
