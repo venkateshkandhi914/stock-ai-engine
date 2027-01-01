@@ -10,6 +10,8 @@ import pytz
 from flask import Flask, jsonify
 
 app = Flask(__name__)
+application = app
+
 
 # ==================== CONFIG & ENV ====================
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
