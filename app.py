@@ -396,6 +396,7 @@ def home():
     })
 
 
+
 @app.route("/scan")
 def run_scan():
     return jsonify(scan_all_markets())
