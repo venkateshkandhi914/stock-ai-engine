@@ -64,6 +64,9 @@ def mark_alerted_today(symbol, today_str):
 def is_good_trading_time(dt_ist, is_crypto=False):
     if is_crypto:
         return True
+    # శనివారం (5) మరియు ఆదివారం (6) మార్కెట్ సెలవు -> స్టాక్స్ స్కాన్ బ్లాక్
+    if dt_ist.weekday() >= 5:
+        return False
     hhmm = dt_ist.hour * 100 + dt_ist.minute
     return 925 <= hhmm <= 1445
 
@@ -194,6 +197,10 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
     idx = len(df) - 2
     last = df.iloc[idx]
     last_time = df.index[idx]
+
+    # పాత రోజు/హాలిడే క్యాండిల్స్‌ను కఠినంగా ఆపడం (Stocks must match today's IST date)
+    if not is_crypto and last_time.date() != now_ist.date():
+        return None
     if last_time.date() != today_date:
         return None
 
@@ -298,7 +305,7 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
         "stars": stars,
         "hist_summary": hist_summary,
         "prev_times": prev_times,
-        "time": last_time.strftime("%H:%M IST")
+        "time": last_time.strftime("%d-%b %H:%M IST")
     }
 
 
@@ -328,44 +335,46 @@ def scan_all_markets():
     if not scan_lock.acquire(blocking=False):
         return {"status": "skipped", "reason": "Scan already running"}
 
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
     alerts = []
     try:
-        # 1. Stocks Scan (15 రోజుల 5m డేటా -> ఒక్కో స్టాక్ విడివిడిగా + gc.collect)
-        for sym in STOCKS:
-            if not can_alert_today(sym, today_str):
-                continue
-            df = None
-            try:
-                df = yf.download(sym, period="15d", interval="5m", progress=False, auto_adjust=False)
-                res = generate_vn_sniper_signal(df, sym, is_crypto=False)
-                if res:
-                    mark_alerted_today(sym, today_str)
-                    msg = (
-                        f"🎯 <b>VN-SNIPER PRO (COMBINED)</b> {res['stars']}\n"
-                        f"📌 <b>{res['symbol']}</b> | <b>{res['signal']}</b>\n"
-                        f"⏰ Closed Candle: {res['time']}\n"
-                        f"━━━━━━━━━━━━━━━━\n"
-                        f"🎯 Entry: <code>{res['entry']}</code>\n"
-                        f"🛑 SL: <code>{res['sl']}</code>\n"
-                        f"✅ Target (1:2): <code>{res['target']}</code>\n"
-                        f"━━━━━━━━━━━━━━━━\n"
-                        f"📊 <b>Setup:</b> {res['setup_tag']}\n"
-                        f"🕰️ <b>History:</b> {res['hist_summary']}\n"
-                        f"🕒 <b>Prev Times:</b> {res['prev_times']}\n"
-                        f"📈 PDH: {res['pdh']} | PDL: {res['pdl']}\n"
-                        f"🛡️ S1: {res['s1']} | S2: {res['s2']} | R1: {res['r1']} | R2: {res['r2']}"
-                    )
-                    send_telegram(msg)
-                    alerts.append(res)
-            except Exception as e:
-                print(f"Stock scan error {sym}: {e}")
-            finally:
-                if df is not None:
-                    del df
-                gc.collect()
+        # 1. Stocks Scan (కేవలం ట్రేడింగ్ రోజు & టైమ్‌లో మాత్రమే)
+        if is_good_trading_time(now_ist, is_crypto=False):
+            for sym in STOCKS:
+                if not can_alert_today(sym, today_str):
+                    continue
+                df = None
+                try:
+                    df = yf.download(sym, period="15d", interval="5m", progress=False, auto_adjust=False)
+                    res = generate_vn_sniper_signal(df, sym, is_crypto=False)
+                    if res:
+                        mark_alerted_today(sym, today_str)
+                        msg = (
+                            f"🎯 <b>VN-SNIPER PRO (COMBINED)</b> {res['stars']}\n"
+                            f"📌 <b>{res['symbol']}</b> | <b>{res['signal']}</b>\n"
+                            f"⏰ Closed Candle: {res['time']}\n"
+                            f"━━━━━━━━━━━━━━━━\n"
+                            f"🎯 Entry: <code>{res['entry']}</code>\n"
+                            f"🛑 SL: <code>{res['sl']}</code>\n"
+                            f"✅ Target (1:2): <code>{res['target']}</code>\n"
+                            f"━━━━━━━━━━━━━━━━\n"
+                            f"📊 <b>Setup:</b> {res['setup_tag']}\n"
+                            f"🕰️ <b>History:</b> {res['hist_summary']}\n"
+                            f"🕒 <b>Prev Times:</b> {res['prev_times']}\n"
+                            f"📈 PDH: {res['pdh']} | PDL: {res['pdl']}\n"
+                            f"🛡️ S1: {res['s1']} | S2: {res['s2']} | R1: {res['r1']} | R2: {res['r2']}"
+                        )
+                        send_telegram(msg)
+                        alerts.append(res)
+                except Exception as e:
+                    print(f"Stock scan error {sym}: {e}")
+                finally:
+                    if df is not None:
+                        del df
+                    gc.collect()
 
-        # 2. Crypto Scan
+        # 2. Crypto Scan (24/7)
         for sym in CRYPTOS:
             if not can_alert_today(sym, today_str):
                 continue
@@ -405,7 +414,7 @@ def scan_all_markets():
 @app.route("/")
 def home():
     return jsonify({
-        "app": "VN-Sniper Pro v5 (Combined Backtest-Proven - 15d UP/DOWN)",
+        "app": "VN-Sniper Pro v5 (Combined Backtest-Proven - 15d UP/DOWN + Holiday Safe)",
         "strategy": "PDH/PDL Sweep + UP/DOWN Sideways (⭐ Prev UP/DOWN) + Vol>20SMA + VWAP",
         "routes": ["/", "/scan", "/scan_top", "/ping", "/test_telegram"],
         "time_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
@@ -425,7 +434,7 @@ def ping():
 
 @app.route("/test_telegram")
 def test_telegram():
-    ok = send_telegram("✅ <b>VN-Sniper Pro v5 Test:</b> 15d UP/DOWN Sideways + Combined Engine + Render Memory Fix Active!")
+    ok = send_telegram("✅ <b>VN-Sniper Pro v5 Test:</b> 15d UP/DOWN Sideways + Weekend/Holiday Block Active!")
     return jsonify({"telegram_sent": ok})
 
 
