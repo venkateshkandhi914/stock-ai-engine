@@ -81,15 +81,17 @@ def calc_pivots(prev_high, prev_low, prev_close):
     return round(s1, 2), round(s2, 2), round(r1, 2), round(r2, 2)
 
 
-# ==================== HISTORICAL BIAS (15 DAYS, UP & DOWN) ====================
-def get_hist_bias(df, idx, trend_val="UP", window=6, lookahead=6, max_range_pct=0.60, move_thresh=0.15, min_hist=3, min_prob=55.0):
+# ==================== HISTORICAL BIAS (STOCKS: 15d | CRYPTO: 3d) ====================
+def get_hist_bias(df, idx, trend_val="UP", is_crypto=False, window=6, lookahead=6, max_range_pct=0.60, move_thresh=0.15, min_hist=3, min_prob=55.0):
     trends = df["Trend"].values
     highs = df["High"].values
     lows = df["Low"].values
     closes = df["Close"].values
     idx_times = df.index
 
-    start_i = max(25, idx - 1125)  # గత ~15 ట్రేడింగ్ రోజులు (75 * 15)
+    # క్రిప్టో 24/7 (288 * 3 = 864 క్యాండిల్స్ = గత 3 రోజులు) | స్టాక్స్ (75 * 15 = 1125 క్యాండిల్స్ = గత 15 ట్రేడింగ్ రోజులు)
+    lookback_bars = 864 if is_crypto else 1125
+    start_i = max(25, idx - lookback_bars)
     max_i = idx - lookahead - 2
     if max_i <= start_i:
         return None
@@ -226,14 +228,15 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
     pdh_buy = bull_trend and (l < pdl and c > pdl)
     pdh_sell = bear_trend and (h > pdh and c < pdh)
 
-    # SETUP 2: UP లేదా DOWN Trend + Sideways (చివరి 6 క్యాండిల్స్ <= 0.60%) + 15d Hist Bias + Vol>20SMA + VWAP
+    # SETUP 2: UP లేదా DOWN Trend + Sideways (చివరి 6 క్యాండిల్స్ <= 0.60%) + Hist Bias (Crypto: 3d | Stocks: 15d) + Vol>20SMA + VWAP
     c_win_high = float(df["High"].iloc[idx - 5 : idx + 1].max())
     c_win_low = float(df["Low"].iloc[idx - 5 : idx + 1].min())
     range_pct = (c_win_high - c_win_low) / c * 100.0 if c > 0 else 99.0
     current_trend = last["Trend"]
     is_sideways = (current_trend in ["UP", "DOWN"]) and (range_pct <= 0.60)
-    hist = get_hist_bias(df, idx, trend_val=current_trend) if is_sideways else None
+    hist = get_hist_bias(df, idx, trend_val=current_trend, is_crypto=is_crypto) if is_sideways else None
 
+    hist_label = "3d" if is_crypto else "15d"
     chosen = None
     raw_sl_ref = None
     setup_tag = ""
@@ -246,7 +249,7 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
         setup_tag = "PDL Sweep + Vol>20SMA + EMA9/20 & VWAP"
         if hist is not None and hist["side"] == "BUY":
             stars = hist["stars"]
-            hist_summary = f"15d {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
+            hist_summary = f"{hist_label} {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
             prev_times = hist["prev_times"]
         else:
             stars = ""
@@ -256,7 +259,7 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
         setup_tag = "PDH Sweep + Vol>20SMA + EMA9/20 & VWAP"
         if hist is not None and hist["side"] == "SELL":
             stars = hist["stars"]
-            hist_summary = f"15d {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
+            hist_summary = f"{hist_label} {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
             prev_times = hist["prev_times"]
         else:
             stars = ""
@@ -266,13 +269,13 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
             chosen, raw_sl_ref = "BUY", c_win_low
             setup_tag = f"⭐ {current_trend} Trend Sideways → Prev UP + Vol>20SMA + Above VWAP (Range {round(range_pct,2)}%)"
             stars = hist["stars"]
-            hist_summary = f"15d {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
+            hist_summary = f"{hist_label} {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
             prev_times = hist["prev_times"]
         elif hist["side"] == "SELL" and c < vwap_val:
             chosen, raw_sl_ref = "SELL", c_win_high
             setup_tag = f"⭐ {current_trend} Trend Sideways → Prev DOWN + Vol>20SMA + Below VWAP (Range {round(range_pct,2)}%)"
             stars = hist["stars"]
-            hist_summary = f"15d {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
+            hist_summary = f"{hist_label} {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
             prev_times = hist["prev_times"]
 
     if not chosen:
@@ -414,7 +417,7 @@ def scan_all_markets():
 @app.route("/")
 def home():
     return jsonify({
-        "app": "VN-Sniper Pro v5 (Combined Backtest-Proven - 15d UP/DOWN + Holiday Safe)",
+        "app": "VN-Sniper Pro v5 (Combined Backtest-Proven - Stocks 15d / Crypto 3d + Holiday Safe)",
         "strategy": "PDH/PDL Sweep + UP/DOWN Sideways (⭐ Prev UP/DOWN) + Vol>20SMA + VWAP",
         "routes": ["/", "/scan", "/scan_top", "/ping", "/test_telegram"],
         "time_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
@@ -434,7 +437,7 @@ def ping():
 
 @app.route("/test_telegram")
 def test_telegram():
-    ok = send_telegram("✅ <b>VN-Sniper Pro v5 Test:</b> 15d UP/DOWN Sideways + Weekend/Holiday Block Active!")
+    ok = send_telegram("✅ <b>VN-Sniper Pro v5 Test:</b> Stocks 15d / Crypto 3d UP/DOWN Sideways + Weekend/Holiday Block Active!")
     return jsonify({"telegram_sent": ok})
 
 
