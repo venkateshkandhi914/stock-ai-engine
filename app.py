@@ -312,8 +312,9 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
     }
 
 
-# ==================== CRYPTO DATA FETCHER ====================
+# ==================== CRYPTO DATA FETCHER (WITH FALLBACK) ====================
 def fetch_crypto_5m(symbol):
+    # 1. Try Binance first
     try:
         url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=5m&limit=1000"
         r = requests.get(url, timeout=8)
@@ -327,10 +328,45 @@ def fetch_crypto_5m(symbol):
             df.set_index("Datetime", inplace=True)
             for c in ["Open", "High", "Low", "Close", "Volume"]:
                 df[c] = df[c].astype(float)
-            return df[["Open", "High", "Low", "Close", "Volume"]]
+            return df[["Open", "High", "Low", "Close", "Volume"]], "Binance"
+        else:
+            print(f"Binance HTTP {r.status_code} for {symbol}")
     except Exception as e:
         print(f"Binance error for {symbol}: {e}")
-    return None
+
+    # 2. Fallback: KuCoin (e.g., BTCUSDT -> BTC-USDT)
+    try:
+        kc_sym = symbol.replace("USDT", "-USDT")
+        url = f"https://api.kucoin.com/api/v1/market/candles?type=5min&symbol={kc_sym}"
+        r = requests.get(url, timeout=8)
+        if r.status_code == 200:
+            res_json = r.json()
+            if res_json.get("code") == "200000" and res_json.get("data"):
+                raw = res_json["data"]
+                df = pd.DataFrame(raw, columns=[
+                    "Open_time", "Open", "Close", "High", "Low", "Volume", "Turnover"
+                ])
+                df["Datetime"] = pd.to_datetime(df["Open_time"].astype(int), unit="s", utc=True)
+                df.set_index("Datetime", inplace=True)
+                df.sort_index(inplace=True)
+                for c in ["Open", "High", "Low", "Close", "Volume"]:
+                    df[c] = df[c].astype(float)
+                return df[["Open", "High", "Low", "Close", "Volume"]], "KuCoin"
+    except Exception as e:
+        print(f"KuCoin error for {symbol}: {e}")
+
+    # 3. Fallback: Yahoo Finance (e.g., BTCUSDT -> BTC-USD)
+    try:
+        yf_sym = symbol.replace("USDT", "-USD")
+        df = yf.download(yf_sym, period="5d", interval="5m", progress=False, auto_adjust=False)
+        if df is not None and len(df) > 55:
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            return df[["Open", "High", "Low", "Close", "Volume"]], "Yahoo"
+    except Exception as e:
+        print(f"Yahoo fallback error for {symbol}: {e}")
+
+    return None, "FAILED"
 
 
 # ==================== SCANNERS (RENDER MEMORY SAFE) ====================
@@ -383,13 +419,13 @@ def scan_all_markets():
                 continue
             df = None
             try:
-                df = fetch_crypto_5m(sym)
+                df, src = fetch_crypto_5m(sym)
                 res = generate_vn_sniper_signal(df, sym, is_crypto=True)
                 if res:
                     mark_alerted_today(sym, today_str)
                     msg = (
                         f"🪙 <b>VN-SNIPER CRYPTO (COMBINED)</b> {res['stars']}\n"
-                        f"📌 <b>{res['symbol']}</b> | <b>{res['signal']}</b>\n"
+                        f"📌 <b>{res['symbol']}</b> | <b>{res['signal']}</b> ({src})\n"
                         f"⏰ Closed Candle: {res['time']}\n"
                         f"🎯 Entry: <code>{res['entry']}</code>\n"
                         f"🛑 SL: <code>{res['sl']}</code>\n"
@@ -417,9 +453,9 @@ def scan_all_markets():
 @app.route("/")
 def home():
     return jsonify({
-        "app": "VN-Sniper Pro v5 (Combined Backtest-Proven - Stocks 15d / Crypto 3d + Holiday Safe)",
+        "app": "VN-Sniper Pro v5 (Combined Backtest-Proven - Stocks 15d / Crypto 3d + Multi-Source Fallback + Holiday Safe)",
         "strategy": "PDH/PDL Sweep + UP/DOWN Sideways (⭐ Prev UP/DOWN) + Vol>20SMA + VWAP",
-        "routes": ["/", "/scan", "/scan_top", "/ping", "/test_telegram"],
+        "routes": ["/", "/scan", "/scan_top", "/ping", "/test_telegram", "/debug_crypto"],
         "time_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
     })
 
@@ -437,8 +473,32 @@ def ping():
 
 @app.route("/test_telegram")
 def test_telegram():
-    ok = send_telegram("✅ <b>VN-Sniper Pro v5 Test:</b> Stocks 15d / Crypto 3d UP/DOWN Sideways + Weekend/Holiday Block Active!")
+    ok = send_telegram("✅ <b>VN-Sniper Pro v5 Test:</b> Stocks 15d / Crypto 3d UP/DOWN Sideways + Multi-Source Fallback + Weekend/Holiday Block Active!")
     return jsonify({"telegram_sent": ok})
+
+
+@app.route("/debug_crypto")
+def debug_crypto():
+    report = {}
+    for sym in CRYPTOS:
+        df, src = fetch_crypto_5m(sym)
+        if df is None or len(df) < 55:
+            report[sym] = {"source": src, "status": "NO DATA"}
+            continue
+        res = generate_vn_sniper_signal(df, sym, is_crypto=True)
+        last_close = round(float(df["Close"].iloc[-2]), 2)
+        last_vol = round(float(df["Volume"].iloc[-2]), 2)
+        vol_sma = round(float(df["Volume"].rolling(20).mean().iloc[-2]), 2)
+        report[sym] = {
+            "source": src,
+            "candles": len(df),
+            "last_close": last_close,
+            "vol_ok": last_vol > vol_sma,
+            "vol": last_vol,
+            "vol_sma20": vol_sma,
+            "signal": res["signal"] if res else "No setup matched"
+        }
+    return jsonify(report)
 
 
 if __name__ == "__main__":
