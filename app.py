@@ -230,16 +230,30 @@ def generate_vn_sniper_signal(df, symbol, is_crypto=False):
     chosen = None
     raw_sl_ref = None
     setup_tag = ""
-    stars = "⭐⭐⭐ (PDH/PDL)"
+    stars = ""
     hist_summary = "PDH/PDL Sweep Setup"
     prev_times = "N/A"
 
     if pdh_buy:
         chosen, raw_sl_ref = "BUY", l
         setup_tag = "PDL Sweep + Vol>20SMA + EMA9/20 & VWAP"
+        if hist is not None and hist["side"] == "BUY":
+            stars = hist["stars"]
+            hist_summary = f"15d {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
+            prev_times = hist["prev_times"]
+        else:
+            stars = ""
+            hist_summary = "PDH/PDL Sweep Setup"
     elif pdh_sell:
         chosen, raw_sl_ref = "SELL", h
         setup_tag = "PDH Sweep + Vol>20SMA + EMA9/20 & VWAP"
+        if hist is not None and hist["side"] == "SELL":
+            stars = hist["stars"]
+            hist_summary = f"15d {hist['total']} matches (UP: {hist['up_cnt']} | DOWN: {hist['down_cnt']}) → {hist['prob']}%"
+            prev_times = hist["prev_times"]
+        else:
+            stars = ""
+            hist_summary = "PDH/PDL Sweep Setup"
     elif hist is not None:
         if hist["side"] == "BUY" and c > vwap_val:
             chosen, raw_sl_ref = "BUY", c_win_low
@@ -393,14 +407,20 @@ def home():
     return jsonify({
         "app": "VN-Sniper Pro v5 (Combined Backtest-Proven - 15d UP/DOWN)",
         "strategy": "PDH/PDL Sweep + UP/DOWN Sideways (⭐ Prev UP/DOWN) + Vol>20SMA + VWAP",
-        "memory_fix": "Single-symbol 15d fetch + gc.collect() + scan_lock",
+        "routes": ["/", "/scan", "/scan_top", "/ping", "/test_telegram"],
         "time_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
     })
 
 
 @app.route("/scan")
+@app.route("/scan_top")
 def run_scan():
     return jsonify(scan_all_markets())
+
+
+@app.route("/ping")
+def ping():
+    return jsonify({"status": "alive", "time_ist": datetime.now(IST).strftime("%H:%M:%S IST")})
 
 
 @app.route("/test_telegram")
